@@ -2,6 +2,7 @@ package ru.audiosynchronizer
 
 import org.junit.Assert.*
 import org.junit.Test
+import ru.audiosynchronizer.audio.OutputRevision
 import ru.audiosynchronizer.protocol.*
 import ru.audiosynchronizer.sync.*
 import kotlin.math.abs
@@ -106,5 +107,78 @@ class SyncTest {
         assertTrue(t.atNs > 2*SECOND)
         val seek = m.move(3*SECOND,4*SECOND,false,MS)
         assertEquals(3*SECOND,seek.position(6*SECOND,8*SECOND))
+    }
+
+    @Test fun listenerRemainsPrimedAcrossLastMomentSeek() {
+        val host = TimelineManager()
+        val listener = TimelineManager()
+        val duration = 30 * SECOND
+        val start = host.start(host.arm(), SECOND, 4 * MS, 27 * SECOND, duration)!!
+        assertTrue(listener.accept(start))
+        val end = start.atNs + 3 * SECOND
+        assertFalse(host.shouldFinish(end + 299 * MS, duration, false))
+        assertTrue(host.shouldFinish(end + 300 * MS, duration, false))
+        assertFalse(listener.shouldFinish(end + 302 * MS, duration, true))
+        assertFalse(listener.shouldFinish(end + 1999 * MS, duration, true))
+        assertTrue(listener.shouldFinish(end + 2 * SECOND, duration, true))
+        val move = host.move(20 * SECOND, end - 10 * MS, true, 120 * MS)
+        assertTrue(listener.accept(move))
+        assertFalse(listener.shouldFinish(end + 2 * SECOND, duration, true))
+        assertEquals(21 * SECOND, listener.timeline.position(move.atNs + SECOND, duration))
+        assertTrue(listener.accept(host.pause(duration, move.atNs + 10 * SECOND)))
+        assertFalse(listener.shouldFinish(move.atNs + 13 * SECOND, duration, true))
+    }
+
+    @Test fun asymmetricSuspendDoesNotChangeBootTimeMapping() {
+        // The two clocks advance during pause even if either CPU stops. Model different
+        // accumulated uptime losses and check the first start after wake on both sides.
+        val bootGap = 900 * SECOND
+        repeat(40) { sample((it + 1L) * 900 * MS, bootGap) }
+        val manager = TimelineManager()
+        var boot = 40 * SECOND
+        for (sleepMs in listOf(450L, -950L, 3500L)) {
+            val hostUptime = boot + bootGap - (-sleepMs).coerceAtLeast(0) * MS
+            val listenerUptime = boot - sleepMs.coerceAtLeast(0) * MS
+            assertNotEquals(bootGap, hostUptime - listenerUptime)
+            assertTrue(sample(boot, bootGap))
+            assertTrue(clock.ready)
+            val start = manager.start(manager.arm(), boot + bootGap, clock.roundTripNs, SECOND, 9 * SECOND)!!
+            val localStart = start.atNs - clock.offsetAt(boot)
+            assertEquals(start.atNs - (boot + bootGap), localStart - boot)
+            assertEquals(2 * SECOND, start.position(localStart + SECOND + clock.offsetAt(boot), 9 * SECOND))
+            boot += 4 * SECOND
+        }
+    }
+
+    @Test fun seekAllowsNetworkToSlowDownWithEarlyTrim() {
+        repeat(40) { sample((it + 1L) * 900 * MS, 28 * SECOND) }
+        val now = 40 * SECOND
+        assertTrue(sample(now, 28 * SECOND, 120 * MS, 120 * MS))
+        assertEquals(4 * MS, clock.roundTripNs)
+        val m = TimelineManager()
+        val play = m.start(m.arm(), now, clock.roundTripNs, 0, 10 * SECOND)!!
+        val seek = m.move(SECOND, now, true, clock.roundTripNs)
+        for (t in listOf(play, seek)) {
+            val waitMs = m.ackWaitMs(t, now, -250)
+            assertTrue(waitMs > 240)
+            assertTrue(now + waitMs * MS < t.atNs - 250 * MS)
+            assertEquals(m.ackWaitMs(t, now, 0), m.ackWaitMs(t, now, 250))
+            assertEquals(1L, m.ackWaitMs(t, t.atNs, 0))
+        }
+    }
+
+    @Test fun userTrimTakesEffectOnceWithoutChangingWireRevision() {
+        val stream = OutputRevision()
+        val t = Timeline(16, 20 * SECOND, 0, true)
+        val initial = stream.forSchedule(t, 0)
+        val manual = stream.forSchedule(t, 20)
+        assertTrue(manual > initial)
+        repeat(30) { assertEquals(manual, stream.forSchedule(t, 20)) }
+        val earlier = stream.forSchedule(t, -1)
+        assertTrue(earlier > manual)
+        assertEquals(16L, t.revision)
+        assertTrue(stream.forSchedule(t.copy(revision = 17), -1) > earlier)
+        assertEquals(0L, stream.forSchedule(Timeline(), 0))
+        assertTrue(stream.forSchedule(t, -1) > earlier)
     }
 }

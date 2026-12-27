@@ -1,5 +1,6 @@
 from array import array
 from pathlib import Path
+from random import Random
 import tempfile
 import unittest
 
@@ -39,6 +40,46 @@ class AcousticTest(unittest.TestCase):
         result = estimate(recording(87,44100,missing=(1,3)),44100)
         self.assertAlmostEqual(result["right_minus_left_ms"],87,delta=1)
         self.assertEqual(result["pulses"],7)
+
+    def test_full_train_in_one_minute_recording(self):
+        padding = array("h", [0]) * (16000 * 22)
+        samples = padding + recording(23, length=16) + padding
+        result = estimate(samples, 16000)
+        self.assertAlmostEqual(result["right_minus_left_ms"], 23, delta=1)
+        self.assertEqual(result["pulses"], 16)
+
+    def test_minimum_six_pairs_with_background_noise(self):
+        rng = Random(727)
+        samples = array("h", (v + rng.randint(-350, 350) for v in recording(-43, length=6)))
+        result = estimate(samples, 16000)
+        self.assertAlmostEqual(result["right_minus_left_ms"], -43, delta=1)
+        self.assertEqual(result["pulses"], 6)
+
+    def test_reject_just_five_pairs(self):
+        with self.assertRaises(ValueError):
+            estimate(recording(19, length=6, missing=(1, 3)), 16000)
+
+    def test_reject_changing_delay(self):
+        samples = recording(80, length=4) + recording(15, length=4)
+        with self.assertRaisesRegex(ValueError, "нестабильна"):
+            estimate(samples, 16000)
+
+    def test_reject_background_noise(self):
+        rng = Random(969)
+        samples = array("h", (rng.randint(-3200, 3200) for _ in range(16000 * 8)))
+        with self.assertRaises(ValueError):
+            estimate(samples, 16000)
+
+    def test_reject_noise_bursts_matching_pulse_timing(self):
+        # A periodic sound can have energy in both bands without either test tone.
+        rng = Random(9678)
+        samples = array("h", [0]) * (16000 * 8)
+        for second in range(8):
+            start = second * 16000 + 8000
+            for j in range(384):
+                samples[start+j] = rng.randint(-3000, 3000)
+        with self.assertRaises(ValueError):
+            estimate(samples, 16000)
 
     def test_reject_silence(self):
         with self.assertRaises(ValueError):

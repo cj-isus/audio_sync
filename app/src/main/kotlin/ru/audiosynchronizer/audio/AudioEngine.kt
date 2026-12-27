@@ -10,6 +10,27 @@ data class AudioStats(
     val signalFrames: Long = 0, val xruns: Long = -1, val lost: Boolean = false
 )
 
+/** Only explicit position or trim changes should realign the renderer. A refreshed
+ * estimate of the two devices' clock offset keeps the current revision for smooth drift correction. */
+internal class OutputRevision {
+    private var serial = 0L
+    private var anchor: Long? = null
+    private var trim = 0
+
+    fun forSchedule(t: Timeline, delayMs: Int): Long {
+        if (!t.playing) {
+            anchor = null
+            return 0L
+        }
+        if (anchor != t.revision || trim != delayMs) {
+            anchor = t.revision
+            trim = delayMs
+            serial++
+        }
+        return serial
+    }
+}
+
 /** Open/close on IO. JNI access is serialized so a late poll can't touch a released stream. */
 class AudioEngine(track: PreparedTrack) : Closeable {
     private external fun nativeOpen(fd: Int, bytes: Long, rate: Int, channels: Int): Long
@@ -18,6 +39,7 @@ class AudioEngine(track: PreparedTrack) : Closeable {
     private external fun nativeClose(ptr: Long)
 
     private val values = LongArray(6)
+    private val outputRevision = OutputRevision()
     private var ptr: Long = ParcelFileDescriptor.open(track.file, ParcelFileDescriptor.MODE_READ_ONLY).use {
         nativeOpen(it.fd, track.meta.bytes, track.meta.rate, track.meta.channels)
     }
@@ -27,8 +49,9 @@ class AudioEngine(track: PreparedTrack) : Closeable {
     }
 
     @Synchronized fun schedule(t: Timeline, offsetNs: Long, delayMs: Int, output: Output) {
-        if (ptr != 0L) nativeSchedule(ptr, if (t.playing) t.revision else 0,
-            t.atNs - offsetNs + delayMs.coerceIn(-250, 250) * MS, t.fromNs, output.ordinal)
+        val trim = delayMs.coerceIn(-250, 250)
+        if (ptr != 0L) nativeSchedule(ptr, outputRevision.forSchedule(t, trim),
+            t.atNs - offsetNs + trim * MS, t.fromNs, output.ordinal)
     }
 
     @Synchronized fun stats(): AudioStats {

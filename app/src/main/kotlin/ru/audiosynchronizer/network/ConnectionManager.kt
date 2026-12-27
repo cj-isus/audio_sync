@@ -14,12 +14,17 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 
+// Keep the ASY3 Hello frame readable by 3.0.0. Only send the new reply to a
+// peer that advertised it on this particular connection.
+private const val RESUME_SUFFIX = " [R1]"
+
 /** Single-use transport. A disconnect only closes resources owned by this attempt. */
 class ConnectionManager(
     private val tls: PeerTls,
     private val endpoint: Endpoint?,
     private val nickname: String,
     private val expectedPin: String?,
+    private val nowNs: () -> Long,
     private val port: Int = PORT
 ) : Closeable {
     private val pending = Channel<Message>(24)
@@ -31,6 +36,8 @@ class ConnectionManager(
     @Volatile private var writingSince = 0L
     @Volatile private var lastPacket = 0L
     @Volatile var playing = false
+    @Volatile var supportsResume = false
+        private set
 
     fun send(message: Message) {
         if (!pending.trySend(message).isSuccess) close()
@@ -75,17 +82,19 @@ class ConnectionManager(
             val link = tls.open(client, endpoint == null, expectedPin ?: endpoint?.pin)
             val source = DataInputStream(link.socket.inputStream.buffered(CHUNK_BYTES))
             val output = DataOutputStream(link.socket.outputStream.buffered(CHUNK_BYTES))
-            MessageCodec.write(output, Hello(nickname.take(48)))
+            val name = displayTitle(nickname.take(48 - RESUME_SUFFIX.length))
+            MessageCodec.write(output, Hello(name + RESUME_SUFFIX))
             val hello = MessageCodec.read(source) as? Hello ?: throw ProtocolError()
-            lastPacket = System.nanoTime()
+            supportsResume = hello.name.endsWith(RESUME_SUFFIX)
+            lastPacket = nowNs()
             coroutineScope {
                 val writer = launch {
                     try {
                         for (msg in pending) {
-                            writingSince = System.nanoTime()
+                            writingSince = nowNs()
                             val stamped = when (msg) {
-                                is Pong -> msg.copy(t3 = System.nanoTime())
-                                is Ping -> Ping(System.nanoTime())
+                                is Pong -> msg.copy(t3 = nowNs())
+                                is Ping -> Ping(nowNs())
                                 else -> msg
                             }
                             MessageCodec.write(output, stamped)
@@ -103,7 +112,7 @@ class ConnectionManager(
                         // Decoding and large transfers may legitimately delay control packets.
                         delay(if (playing) 400L else 1500L)
                         val since = writingSince
-                        val now = System.nanoTime()
+                        val now = nowNs()
                         val readTimeout = if (playing) 2200 * MS else 9 * SECOND
                         if (now - lastPacket > readTimeout || (since != 0L && now - since > 8 * SECOND)) {
                             close()
@@ -113,10 +122,10 @@ class ConnectionManager(
                     }
                 }
                 try {
-                    onLink(link.otherPin, link.code, hello.name)
+                    onLink(link.otherPin, link.code, hello.name.removeSuffix(RESUME_SUFFIX))
                     while (isActive && !closed.get()) {
                         val msg = MessageCodec.read(source)
-                        val now = System.nanoTime()
+                        val now = nowNs()
                         lastPacket = now
                         when (msg) {
                             is Ping -> {

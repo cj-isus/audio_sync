@@ -7,6 +7,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import org.junit.*
 import org.junit.Assert.*
+import ru.audiosynchronizer.audio.CheckSignal
+import ru.audiosynchronizer.audio.PcmSink
 import ru.audiosynchronizer.network.*
 import ru.audiosynchronizer.protocol.*
 import ru.audiosynchronizer.sync.*
@@ -22,6 +24,8 @@ class PairTest {
     private val peer get() = session.link.status.value
     private val events get() = File(app.filesDir,"pair-events")
     private val permit get() = File(app.filesDir,"pair-approve")
+    private val interruptTransfer get() = args.getString("interruptTransfer") == "1"
+    private val resumeTitle = "Проверка докачки"
 
     private fun ui(action: () -> Unit) = instrumentation.runOnMainSync(action)
     private fun event(text: String) {
@@ -34,16 +38,81 @@ class PairTest {
         event("$label pos=${s.positionNs/MS} rendered=${stats.renderedNs/MS} callbacks=${stats.callbacks} signal=${stats.signalFrames} xruns=${stats.xruns} latencyNs=${stats.latencyNs} rttNs=${peer.rttNs}")
     }
 
-    private fun await(label: String, timeout: Long = 30_000, done: () -> Boolean) {
+    // Only the synthetic PCM inside this debug application's private cache.
+    private fun evictTestTrack(prefix: String) {
+        val track = requireNotNull(session.player.source)
+        val file = track.file.canonicalFile
+        assertEquals(File(app.cacheDir, "pair-pcm").canonicalFile, file.parentFile)
+        assertTrue(file.name.startsWith(prefix) && file.extension == "pcm")
+        assertTrue(track.available)
+        assertTrue(file.delete())
+        assertFalse(track.available)
+    }
+
+    private fun await(label: String, timeout: Long = 30_000, retryExpected: Boolean = false, done: () -> Boolean) {
         val limit = SystemClock.elapsedRealtime() + timeout
         while (!done()) {
-            if (SystemClock.elapsedRealtime() > limit || peer.step == LinkStep.FAILED || state.retrySend) {
+            if (SystemClock.elapsedRealtime() > limit || peer.step == LinkStep.FAILED || (state.retrySend && !retryExpected)) {
                 val issue = "FAIL $label step=${peer.step} phase=${state.phase} pos=${state.positionNs/MS} progress=${(state.progress*100).toInt()} peer=${peer.message} player=${state.notice}"
                 event(issue)
                 fail(issue)
             }
             SystemClock.sleep(35)
         }
+    }
+
+    // An optional larger transfer, entirely inside the debug app's own cache. Never
+    // disable the device's network or touch the user's media when simulating drops.
+    private fun hostInterruptedTransfer() {
+        assertTrue(session.link.connection?.supportsResume == true)
+        val track = PcmSink(File(app.cacheDir, "pair-pcm"), resumeTitle).use { sink ->
+            repeat(4) { CheckSignal.write(sink) }
+            sink.finish()
+        }
+        ui { session.player.replace(track); session.offer() }
+        repeat(3) { index ->
+            await("transfer drop $index", 60_000, retryExpected = true) { !session.link.online }
+            await("transfer return $index", 60_000, retryExpected = true) { session.link.online }
+        }
+        await("manual retry", retryExpected = true) { state.retrySend && !state.working }
+        assertSame(track, session.player.source)
+        assertFalse(state.canPlay)
+        SystemClock.sleep(900)
+        assertTrue(state.retrySend && !state.working)
+        event("RETRY_LIMIT")
+        ui { session.offer(); session.offer() }
+        await("resumed upload", 120_000) { state.phase == Phase.READY && !state.retrySend }
+        assertTrue(session.lastResumeBytes in 1..track.meta.bytes)
+        event("PARTIAL offset=${session.lastResumeBytes} total=${track.meta.bytes}")
+        SystemClock.sleep(1100)
+    }
+
+    private fun listenerInterruptedTransfer() {
+        var previous = 0L
+        repeat(3) { index ->
+            val s = runBlocking {
+                withTimeout(60_000) {
+                    session.player.status.first {
+                        val meta = it.track
+                        it.phase == Phase.RECEIVING && meta?.title == resumeTitle &&
+                            it.progress > session.lastResumeBytes.toFloat() / meta.bytes
+                    }
+                }
+            }
+            assertTrue(s.progress < 1f)
+            assertTrue(session.link.connection?.supportsResume == true)
+            val offset = session.lastResumeBytes
+            if (index == 0) assertEquals(0L, offset) else assertTrue(offset > previous)
+            previous = offset
+            ui { session.link.connection?.close() }
+            await("partial drop $index") { !session.link.online }
+            await("partial return $index", 60_000) { session.link.online }
+        }
+        await("resumed download", 120_000) { state.phase == Phase.READY && state.track?.title == resumeTitle }
+        val track = requireNotNull(session.player.source)
+        assertTrue(track.available)
+        assertTrue(session.lastResumeBytes in (previous + 1)..track.meta.bytes)
+        event("PARTIAL offset=${session.lastResumeBytes} total=${track.meta.bytes}")
     }
 
     @Before fun init() {
@@ -76,6 +145,9 @@ class PairTest {
         await("approval",75_000) { permit.isFile && permit.readText().trim() == code }
         ui { session.link.confirm() }
         await("clock") { peer.step == LinkStep.ONLINE }
+        val before = SystemClock.elapsedRealtimeNanos()
+        val local = session.link.localTimeNs()
+        assertTrue(local in before..SystemClock.elapsedRealtimeNanos())
         report("PAIRED")
     }
 
@@ -92,6 +164,7 @@ class PairTest {
         }
         assertTrue(session.link.online)
         event("CANCELLED")
+        if (interruptTransfer) hostInterruptedTransfer()
         ui { session.prepare(null) }
         await("track",60_000) { peer.step == LinkStep.ONLINE && state.phase == Phase.READY }
         report("VERIFIED")
@@ -127,13 +200,48 @@ class PairTest {
         await("replay") { state.phase == Phase.PLAYING && state.stats.signalFrames > 0 }
         report("REPLAY")
         await("replay end") { state.phase == Phase.ENDED }
-        SystemClock.sleep(1600)
+        SystemClock.sleep(1000)
+        val connection = session.link.connection
+        evictTestTrack("out-")
+        ui { session.player.play() }
+        await("host cache cleared") { state.phase == Phase.EMPTY && state.notice != null }
+        assertSame(connection, session.link.connection)
+        assertTrue(session.link.online)
+        event("CLEARED")
+        SystemClock.sleep(800)
+        ui { session.prepare(null) }
+        await("cache reload",60_000) { state.phase == Phase.READY }
+        // The listener has removed its own verified test file. Its first Prime
+        // must trigger a reconnect, followed by a fresh copy without auto-play.
+        SystemClock.sleep(1400)
+        ui { session.player.play() }
+        await("lost listener track") { peer.step != LinkStep.ONLINE }
+        await("recovered listener",75_000) { session.link.online && state.phase == Phase.READY }
+        event("RECOVERED")
+        ui { session.player.seek(27 * SECOND); session.player.play() }
+        await("play after eviction") { state.phase == Phase.PLAYING && state.stats.signalFrames > 100 }
+        report("RELOADED")
+        if (interruptTransfer) {
+            runBlocking {
+                withTimeout(12_000) {
+                    session.player.status.first { it.phase == Phase.PLAYING && it.positionNs == it.durationNs }
+                    withContext(Dispatchers.Main) { session.player.seek(24 * SECOND) }
+                }
+            }
+            await("seek from tail") {
+                state.phase == Phase.PLAYING && state.positionNs in 24 * SECOND..26 * SECOND && state.stats.signalFrames > 0
+            }
+            report("TAIL")
+        }
+        await("final end") { state.phase == Phase.ENDED }
+        SystemClock.sleep(1200)
         event("PASS")
     }
 
     @Test fun listener() {
         connect(false)
-        await("receive",60_000) { state.track != null && !state.working }
+        if (interruptTransfer) listenerInterruptedTransfer()
+        await("receive",60_000) { state.track?.title == CheckSignal.TITLE && !state.working }
         val original = session.player.source
         event("HASH " + requireNotNull(state.track).hash)
         await("audible frames") { state.phase == Phase.PLAYING && state.positionNs > 3*SECOND && state.stats.signalFrames > 100 }
@@ -165,6 +273,28 @@ class PairTest {
         assertSame("Repeated selection should reuse verified audio",original,session.player.source)
         report("REPLAY")
         await("replay end") { state.phase == Phase.ENDED }
+        val connection = session.link.connection
+        await("clear after eviction") { state.phase == Phase.EMPTY }
+        assertSame(connection, session.link.connection)
+        assertTrue(session.link.online)
+        event("CLEARED")
+        await("second copy",60_000) { state.phase == Phase.READY }
+        val missing = session.player.source
+        evictTestTrack("in-")
+        await("listener cache drop") { peer.step != LinkStep.ONLINE }
+        await("fresh listener copy",75_000) { session.link.online && state.track != null && !state.working }
+        assertNotSame(missing, session.player.source)
+        assertTrue(requireNotNull(session.player.source).available)
+        event("RECOVERED")
+        await("play after eviction") { state.phase == Phase.PLAYING && state.stats.signalFrames > 100 }
+        report("RELOADED")
+        if (interruptTransfer) {
+            await("remote seek from tail") {
+                state.phase == Phase.PLAYING && state.positionNs in 24 * SECOND..26 * SECOND && state.stats.signalFrames > 0
+            }
+            report("TAIL")
+        }
+        await("final end") { state.phase == Phase.ENDED }
         event("PASS")
     }
 }

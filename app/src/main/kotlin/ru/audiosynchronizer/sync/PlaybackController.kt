@@ -15,6 +15,7 @@ class PlaybackController(
     context: Context,
     private val scope: CoroutineScope,
     private val link: RoomLink,
+    private val onMissingSource: (PreparedTrack) -> Unit,
     private val role: () -> Role
 ) {
     private val state = MutableStateFlow(PlayerState())
@@ -35,7 +36,7 @@ class PlaybackController(
     private val host get() = role() == Role.HOST
     private val listener get() = role() == Role.LISTENER
     private val offset get() = if (listener) link.offsetNs else 0L
-    private val now get() = System.nanoTime() + offset
+    private val now get() = link.localTimeNs() + offset
 
     fun update(f: (PlayerState) -> PlayerState) { state.value = f(current) }
     fun notice(message: String?) = update { it.copy(notice = message) }
@@ -74,6 +75,8 @@ class PlaybackController(
 
     fun play() {
         if (listener || !current.canPlay || (host && !link.online)) return
+        val track = source ?: return
+        if (!track.available) return onMissingSource(track)
         val id = timeline.arm()
         remoteReady = !host
         if (host) link.send(Prime(id))
@@ -124,7 +127,19 @@ class PlaybackController(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                withContext(Dispatchers.Main.immediate) { if (source === audio) problem(Fault.OUTPUT) }
+                withContext(Dispatchers.Main.immediate) {
+                    if (source === audio && current.phase == Phase.PRIMING) {
+                        when {
+                            audio.available -> problem(Fault.OUTPUT)
+                            listener -> {
+                                // The host can automatically supply a fresh copy on reconnect.
+                                replace(null)
+                                link.connection?.close()
+                            }
+                            else -> onMissingSource(audio)
+                        }
+                    }
+                }
             } catch (_: LinkageError) {
                 withContext(Dispatchers.Main.immediate) { if (source === audio) problem(Fault.OUTPUT) }
             } finally {
@@ -155,7 +170,7 @@ class PlaybackController(
             awaitingAck = t.revision
             link.send(Anchor(t))
             guard = scope.launch {
-                delay(((t.atNs - now) / MS - 70).coerceAtLeast(150))
+                delay(timeline.ackWaitMs(t, now, current.delayMs))
                 if (awaitingAck == t.revision) pause("Второй телефон не подтвердил старт. Попробуйте ещё раз.")
             }
         }
@@ -193,29 +208,30 @@ class PlaybackController(
         tick?.cancel()
         tick = scope.launch {
             var lastCallbacks = 0L
-            var lastSeen = System.nanoTime()
+            var lastSeen = link.localTimeNs()
             while (isActive && device === handle) {
                 val stats = withContext(Dispatchers.IO) { handle.stats() }
                 if (device !== handle) break
                 if (stats.callbacks != lastCallbacks) {
                     lastCallbacks = stats.callbacks
-                    lastSeen = System.nanoTime()
+                    lastSeen = link.localTimeNs()
                 }
-                if (stats.lost || System.nanoTime() - lastSeen > 2 * SECOND) {
+                if (stats.lost || link.localTimeNs() - lastSeen > 2 * SECOND) {
                     problem(Fault.OUTPUT)
                     break
                 }
                 val t = timeline.timeline
                 if (t.playing && current.phase != Phase.PRIMING) {
                     applySchedule()
-                    val time = now
+                    val sampledAt = link.localTimeNs()
+                    val time = sampledAt + offset
                     val remaining = (t.atNs - time).coerceAtLeast(0L)
                     val position = t.position(time, current.durationNs)
                     update {
-                        it.copy(positionNs = position, countdownNs = remaining, stats = stats,
+                        it.copy(positionNs = position, sampledAtNs = sampledAt, countdownNs = remaining, stats = stats,
                             phase = if (remaining > 0) Phase.COUNTDOWN else Phase.PLAYING)
                     }
-                    if (time - t.atNs >= current.durationNs - t.fromNs + 300 * MS) {
+                    if (timeline.shouldFinish(time, current.durationNs, listener)) {
                         if (listener) {
                             stopAudio()
                             update { it.copy(phase = Phase.ENDED, positionNs = it.durationNs) }
@@ -232,7 +248,13 @@ class PlaybackController(
         if (listener || source == null || current.working || current.phase == Phase.PRIMING || current.retrySend) return
         val target = ns.coerceIn(0, current.durationNs)
         if (current.playing && target < current.durationNs) {
-            schedule(timeline.move(target, now, true, link.rttNs))
+            val time = now
+            // An older listener may already have released its output in the end-of-track
+            // tail. Reopen both streams instead of asking it to seek a closed stream.
+            if (host && timeline.timeline.position(time, current.durationNs) >= current.durationNs) {
+                pauseAt(target)
+                play()
+            } else schedule(timeline.move(target, time, true, link.rttNs))
         } else pauseAt(target)
     }
 

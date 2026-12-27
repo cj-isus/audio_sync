@@ -16,6 +16,8 @@ import wave
 RATE = 48000
 SECONDS = 16
 FREQUENCIES = (1500, 2500)
+MIN_PAIRS = 6
+TONE_WINDOW_MS = 16
 
 
 def pulse(rate: int, frequency: int) -> array:
@@ -61,19 +63,31 @@ def read(path: Path) -> tuple[array, int]:
 
 
 def markers(samples: array, rate: int, frequency: int) -> tuple[list[float], float]:
-    # 2 ms windows cover integer periods for both frequencies at 16/32/48 kHz.
-    # Sliding quadrature detector, 1 ms hop. No reliance on waveform polarity.
-    n = round(rate / 500)
-    c = [math.cos(2 * math.pi * i * frequency / rate) for i in range(n)]
-    s = [math.sin(2 * math.pi * i * frequency / rate) for i in range(n)]
-    levels = []
-    for ms in range(len(samples) * 1000 // rate - 2):
-        j = round(ms * rate / 1000)
-        block = samples[j:j+n]
-        x = sum(v * w for v, w in zip(block, c))
-        y = sum(v * w for v, w in zip(block, s))
-        levels.append(math.hypot(x, y) * 2 / n)
-    peak = sorted(levels)[int(len(levels)*.992)]
+    # Quadrature detection is independent of polarity and starting phase.
+    def detector(window_ms: int):
+        n = round(rate * window_ms / 1000)
+        c = [math.cos(2 * math.pi * i * frequency / rate) for i in range(n)]
+        s = [math.sin(2 * math.pi * i * frequency / rate) for i in range(n)]
+
+        def amplitude(ms: int) -> float:
+            j = round(ms * rate / 1000)
+            block = samples[j:j+n]
+            if len(block) != n:
+                return 0.0
+            x = sum(v * w for v, w in zip(block, c))
+            y = sum(v * w for v, w in zip(block, s))
+            return math.hypot(x, y) * 2 / n
+
+        return amplitude
+
+    # Locate edges with 2 ms windows at a 1 ms hop. Even in a 60 s recording
+    # use at most the steady part of six 24 ms pulses to estimate the peak.
+    short = detector(2)
+    levels = [short(ms) for ms in range(len(samples) * 1000 // rate - 2)]
+    if not levels:
+        raise ValueError("Запись слишком короткая.")
+    rank = min(MIN_PAIRS * TONE_WINDOW_MS, math.ceil(len(levels) * .008))
+    peak = sorted(levels)[-rank]
     floor = statistics.median(levels)
     if peak < max(35, 7*floor):
         raise ValueError("Не слышны оба маркера. Проверьте разделение каналов и громкость.")
@@ -85,8 +99,18 @@ def markers(samples: array, rate: int, frequency: int) -> tuple[list[float], flo
                 groups.append([ms])
             else:
                 groups[-1].append(ms)
-    # Reject isolated clicks, continuous tones and long speech segments.
-    events = [float(g[0]) for g in groups if 10 <= len(g) and 12 <= g[-1]-g[0] <= 65]
+    # Even regular noise bursts can excite both bands. A real pulse sustains
+    # its phase through the middle 16 ms, preserving the narrow-band amplitude.
+    sustained = detector(TONE_WINDOW_MS)
+    events = []
+    for group in groups:
+        if len(group) < 10 or not 12 <= group[-1] - group[0] <= 65:
+            continue
+        start = group[0] + 3
+        middle = levels[start:start + TONE_WINDOW_MS - 1]
+        rms = math.sqrt(sum(x*x for x in middle) / len(middle))
+        if sustained(start) >= max(threshold, .7 * rms):
+            events.append(float(group[0]))
     # Only keep repeated markers about a second apart.
     times = set(events)
     return [t for t in events if any(t + dt in times or t - dt in times
@@ -103,11 +127,12 @@ def estimate(samples: array, rate: int) -> dict:
         hits = [u for u in right if abs(t-u) <= 350]
         if len(hits) == 1 and sum(abs(v-hits[0]) <= 350 for v in left) == 1:
             pairs.append(hits[0]-t)
-    if len(pairs) < 6:
-        raise ValueError("Недостаточно однозначных импульсов. Проверьте каналы, запись и фоновый шум.")
+    if len(pairs) < MIN_PAIRS:
+        raise ValueError("Нужно хотя бы шесть пар импульсов. Проверьте каналы и запишите все 16 секунд в тишине.")
     delay = statistics.median(pairs)
     mad = statistics.median(abs(x-delay) for x in pairs)
-    if mad > 8 or sum(abs(x-delay) <= 15 for x in pairs) < len(pairs) * .8:
+    consistent = sum(abs(x-delay) <= 15 for x in pairs)
+    if mad > 8 or consistent < max(MIN_PAIRS, len(pairs) * .8):
         raise ValueError("Задержка нестабильна. Запишите ещё один проход без постороннего звука.")
     return {"right_minus_left_ms": delay, "median_deviation_ms": mad, "pulses": len(pairs)}
 
@@ -127,12 +152,15 @@ def main() -> None:
     print(f"Пар импульсов — {result['pulses']}. Правый минус левый — {d:+.1f} мс.")
     print(f"Медианное отклонение — {result['median_deviation_ms']:.1f} мс. Шаг оценки — около 1 мс.")
     if abs(d) <= max(2, 2 * result["median_deviation_ms"]):
-        print("Разница мала относительно разброса. Проверьте результат на слух.")
+        print("Разница мала. Проверьте на слух, что каждый телефон играет только свой канал.")
     else:
-        side = "левом" if d > 0 else "правом"
-        print(f"Раньше звучит маркер на {side} телефоне. Попробуйте увеличить там сдвиг на {round(abs(d))} мс.")
-        if abs(d) > 250:
-            print("Разделите поправку между телефонами, если диапазона одного не хватает.")
+        early, late = ("левом", "правом") if d > 0 else ("правом", "левом")
+        correction = round(abs(d))
+        if correction <= 250:
+            print(f"Раньше звучит маркер на {early} телефоне. Попробуйте увеличить там сдвиг на {correction} мс.")
+        else:
+            half = correction // 2
+            print(f"При нулевых сдвигах задайте +{half} мс на {early} телефоне и -{correction - half} мс на {late}.")
     print("Оценка включает путь звука до микрофона. После изменения настройки повторите проверку.")
 
 

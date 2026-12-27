@@ -7,9 +7,11 @@ import java.io.*
 import java.security.MessageDigest
 
 data class PreparedTrack(val meta: Track, val file: File) : Closeable {
+    val available get() = file.isFile && file.length() == meta.bytes && file.canRead()
     override fun close() { file.delete() }
 }
 
+class SourceUnavailable(cause: IOException? = null) : IOException(cause)
 class SpaceError : IOException("Недостаточно места для временного аудио. Освободите место и повторите.")
 const val RESERVE = 32L * 1024 * 1024
 
@@ -41,6 +43,19 @@ class FileTransfer(private val directory: File, val track: Track) : Closeable {
         received += chunk.size
     }
 
+    // The digest and the open file always move together. No partial data is
+    // recovered by filename after leaving a room or restarting the process.
+    @Synchronized private fun resumable(): Boolean {
+        val out = output ?: return false
+        if (!track.canResumeAt(received)) return false
+        return try {
+            out.flush()
+            temp.isFile && temp.length() == received && temp.canRead() && temp.canWrite()
+        } catch (_: IOException) {
+            false
+        }
+    }
+
     @Synchronized fun finish(): PreparedTrack {
         val out = output ?: throw ProtocolError()
         out.close()
@@ -58,19 +73,45 @@ class FileTransfer(private val directory: File, val track: Track) : Closeable {
     }
 
     companion object {
-        suspend fun send(track: PreparedTrack, send: suspend (Message) -> Unit, progress: (Long) -> Unit) {
+        /** Takes ownership of partial. An old peer, changed offer or evicted file restarts at zero. */
+        fun open(directory: File, track: Track, partial: FileTransfer?, supportsResume: Boolean): FileTransfer {
+            if (supportsResume && partial != null && partial.track == track && partial.resumable()) {
+                if (directory.usableSpace >= track.bytes - partial.received + RESERVE) return partial
+                partial.close()
+                throw SpaceError()
+            }
+            partial?.close()
+            return FileTransfer(directory, track)
+        }
+
+        // Only local reads belong here. A failed enqueue is a transport error.
+        private inline fun <T> readSource(read: () -> T): T = try {
+            read()
+        } catch (e: IOException) {
+            throw SourceUnavailable(e)
+        }
+
+        suspend fun send(track: PreparedTrack, send: suspend (Message) -> Unit, progress: (Long) -> Unit) =
+            send(track, 0L, send, progress)
+
+        suspend fun send(track: PreparedTrack, offset: Long, send: suspend (Message) -> Unit, progress: (Long) -> Unit) {
+            currentCoroutineContext().ensureActive()
             val size = track.meta.bytes
-            checkWire(track.file.length() == size)
-            DataInputStream(track.file.inputStream()).use { input ->
-                var sent = 0L
+            checkWire(offset == 0L || track.meta.canResumeAt(offset))
+            if (!track.available) throw SourceUnavailable()
+            readSource { RandomAccessFile(track.file, "r") }.use { input ->
+                if (offset > 0) readSource { input.seek(offset) }
+                var sent = offset
                 while (sent < size) {
                     currentCoroutineContext().ensureActive()
                     val data = ByteArray(minOf(CHUNK_BYTES.toLong(), size - sent).toInt())
-                    input.readFully(data)
+                    readSource { input.readFully(data) }
+                    currentCoroutineContext().ensureActive()
                     send(Message.Data(data))
                     sent += data.size
                     progress(sent)
                 }
+                currentCoroutineContext().ensureActive()
                 send(Message.End)
             }
         }

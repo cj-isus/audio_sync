@@ -53,6 +53,7 @@ object MessageCodec {
             is Ack -> { writeByte(17); writeLong(msg.revision) }
             Pause -> writeByte(18)
             is Problem -> { writeByte(19); writeByte(msg.reason.ordinal) }
+            is Resume -> { writeByte(20); writeLong(msg.offset) }
         }
         flush()
     }
@@ -84,6 +85,7 @@ object MessageCodec {
             17 -> Ack(readLong())
             18 -> Pause
             19 -> Problem(Fault.entries.getOrNull(readUnsignedByte()) ?: throw ProtocolError())
+            20 -> Resume(readLong())
             else -> throw ProtocolError()
         }
     }

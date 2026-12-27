@@ -86,7 +86,7 @@ fun PairScreen(session: SyncSession, role: Role, peer: PeerState, back: () -> Un
             }
             Heading(title,details)
             LinearProgressIndicator(modifier=Modifier.fillMaxWidth(),color=accent,trackColor=Line)
-            if (peer.step == LinkStep.RETURNING && !host) Info("Попытка ${peer.attempt} из 6")
+            if (peer.step == LinkStep.RETURNING && !host && peer.attempt > 0) Info("Попытка ${peer.attempt} из 6")
             Action("Отменить",tint=Muted,filled=false) { session.leave() }
         }
     }

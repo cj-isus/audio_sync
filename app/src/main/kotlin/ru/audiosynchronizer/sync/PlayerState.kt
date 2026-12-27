@@ -11,6 +11,7 @@ data class PlayerState(
     val track: Track? = null,
     val progress: Float = 0f,
     val positionNs: Long = 0,
+    val sampledAtNs: Long = 0,
     val countdownNs: Long = 0,
     val delayMs: Int = 0,
     val output: Output = Output.BOTH,

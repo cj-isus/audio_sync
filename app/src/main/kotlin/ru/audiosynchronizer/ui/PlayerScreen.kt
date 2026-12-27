@@ -7,12 +7,15 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -123,15 +126,7 @@ fun PlayerScreen(session: SyncSession, role: Role, player: PlayerState, peer: Pe
                 PlayerCard(control,player,guest,tint)
                 if (player.retrySend && !guest) Action("Отправить снова", Mark.AGAIN,Amber) { session.offer() }
                 if (!guest) {
-                    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)) {
-                        Action("Другой трек",Mark.NOTES,tint,false,modifier=Modifier.weight(1f),click=choose)
-                        if (player.track.title != CheckSignal.TITLE) {
-                            IconButton(onClick={session.prepare(null)},modifier=Modifier.size(54.dp).clip(RoundedCornerShape(18.dp))
-                                .background(Panel).semantics { contentDescription="Проверка ритма" }) {
-                                Symbol(Mark.WAVE,Mint)
-                            }
-                        }
-                    }
+                    TrackActions(player.track, tint, paired, choose) { session.prepare(null) }
                 } else if (!player.playing)
                     Info("Запуск и перемотка доступны на первом телефоне. Поставить на паузу можно на любом.")
             }
@@ -142,6 +137,50 @@ fun PlayerScreen(session: SyncSession, role: Role, player: PlayerState, peer: Pe
             Text(if(paired) "Завершить сеанс" else "Закрыть плеер",color=Muted)
         }
     }
+}
+
+@Composable
+private fun TrackActions(track: Track, tint: Color, paired: Boolean, choose: () -> Unit, checkRhythm: () -> Unit) {
+    @Composable fun Choose(modifier: Modifier) {
+        Action("Другой трек", Mark.NOTES, tint, filled=false, modifier=modifier, click=choose)
+    }
+    if (track.title == CheckSignal.TITLE) {
+        Choose(Modifier.fillMaxWidth())
+        return
+    }
+    var confirm by rememberSaveable(track.hash) { mutableStateOf(false) }
+    @Composable fun Rhythm(label: String, modifier: Modifier) {
+        Action(label, Mark.WAVE, Mint, filled=false,
+            modifier=modifier.semantics { contentDescription="Проверка ритма" }) { confirm=true }
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        if (maxWidth < 300.dp * scale) {
+            Column(verticalArrangement=Arrangement.spacedBy(10.dp)) {
+                Choose(Modifier.fillMaxWidth())
+                Rhythm("Проверка ритма", Modifier.fillMaxWidth())
+            }
+        } else {
+            val label = if (maxWidth >= 406.dp * scale) "Проверка ритма" else "Ритм"
+            Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                Choose(Modifier.weight(1f))
+                Rhythm(label, Modifier)
+            }
+        }
+    }
+    if (confirm) AlertDialog(
+        onDismissRequest = { confirm=false },
+        title = { Text("Заменить трек?") },
+        text = {
+            val restore = if (paired) "Чтобы вернуться, придётся заново выбрать файл и передать его на второй телефон."
+                          else "Чтобы вернуться, придётся заново выбрать файл."
+            Text("Проверка ритма сбросит позицию в плеере. Исходный файл сохранится. $restore")
+        },
+        confirmButton = {
+            TextButton(onClick={ confirm=false; checkRhythm() }) { Text("Заменить", color=Amber) }
+        },
+        dismissButton = { TextButton(onClick={ confirm=false }) { Text("Отмена") } }
+    )
 }
 
 @Composable
@@ -180,6 +219,8 @@ private fun PlayerCard(control: PlaybackController, s: PlayerState, guest: Boole
     val live = s.phase == Phase.PLAYING
     var drag by remember(track.hash) { mutableStateOf<Float?>(null) }
     val fraction = drag ?: (s.positionNs.toDouble()/s.durationNs.coerceAtLeast(1)).toFloat().coerceIn(0f,1f)
+    val elapsed = time(if (drag == null) s.positionNs else (fraction.toDouble()*s.durationNs).toLong())
+    val duration = time(s.durationNs)
     val demo = track.title == CheckSignal.TITLE
     val beat = if (!live) 0f else if (demo) (1f - (s.positionNs % SECOND) / 370000000f).coerceAtLeast(0f)
         else s.peaks.getOrNull((fraction*s.peaks.size).toInt()) ?: 0f
@@ -202,20 +243,23 @@ private fun PlayerCard(control: PlaybackController, s: PlayerState, guest: Boole
                         val level = if (demo) (if(i%2==0) .72f else .09f) else s.peaks[i]
                         val h = max(.08f,level)*size.height*.45f
                         val x = (i+.5f)*step
-                        drawLine(if (x < size.width*fraction) tint else Muted.copy(.43f),
+                        drawLine(if (x < size.width*fraction) tint else Muted.copy(.52f),
                             Offset(x,center.y-h),Offset(x,center.y+h), step*.56f,StrokeCap.Round)
                     }
                 }
                 if (!guest && !s.retrySend) Slider(value=fraction,onValueChange={drag=it},
                     onValueChangeFinished={drag?.let { control.seek((it.toDouble()*s.durationNs).roundToLong()) };drag=null},
-                    modifier=Modifier.fillMaxWidth().semantics {contentDescription="Позиция трека"},
+                    modifier=Modifier.fillMaxWidth().semantics {
+                        contentDescription="Позиция трека"
+                        stateDescription="$elapsed из $duration"
+                    },
                     colors=SliderDefaults.colors(thumbColor=tint,activeTrackColor=Color.Transparent,
                         inactiveTrackColor=Color.Transparent, inactiveTickColor=Color.Transparent),
                     enabled=s.phase!=Phase.PRIMING)
             }
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
-                Text(time(if (drag == null) s.positionNs else (fraction.toDouble()*s.durationNs).toLong()),color=Paper,fontSize=13.sp)
-                Text(time(s.durationNs),color=Muted,fontSize=13.sp)
+                Text(elapsed,color=Paper,fontSize=13.sp)
+                Text(duration,color=Muted,fontSize=13.sp)
             }
         }
         if (!s.retrySend && (!guest || s.playing)) {
@@ -261,28 +305,54 @@ fun TuningPage(session: SyncSession, role: Role, state: PlayerState, peer: PeerS
             @Composable fun Choice(output: Output, mod: Modifier) {
                 val selected = state.output == output
                 Box(mod.heightIn(min=48.dp).clip(RoundedCornerShape(14.dp)).background(if(selected) Mint else Panel)
-                    .semantics { this.selected=selected }.clickable { player.configure(output=output) }
+                    .selectable(selected, role=androidx.compose.ui.semantics.Role.RadioButton,
+                        onClick={ player.configure(output=output) })
                     .padding(6.dp),contentAlignment=Alignment.Center) {
                     Text(output.label,color=if(selected) Ink else Paper,textAlign=TextAlign.Center,fontSize=14.sp,fontWeight=FontWeight.SemiBold)
                 }
             }
-            if (large) Output.entries.forEach { Choice(it, Modifier.fillMaxWidth()) }
-            else Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+            if (large) Column(Modifier.fillMaxWidth().selectableGroup(),verticalArrangement=Arrangement.spacedBy(6.dp)) {
+                Output.entries.forEach { Choice(it, Modifier.fillMaxWidth()) }
+            } else Row(Modifier.fillMaxWidth().selectableGroup(),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
                 Output.entries.forEach { Choice(it,Modifier.weight(1f)) }
             }
             Info("Для стереопары выберите левый канал на одном телефоне и правый на другом. Для моно оба звучат одинаково.")
         }
         Sheet {
+            // Preview the drag, then apply one explicit audio realignment on release.
+            var preview by remember { mutableStateOf<Int?>(null) }
+            val delay = preview ?: state.delayMs
             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
                 Text("Сдвиг звука",Modifier.weight(1f),color=Paper,fontSize=18.sp,fontWeight=FontWeight.Bold)
-                Text(delayText(state.delayMs),color=Mint,fontSize=20.sp,fontWeight=FontWeight.Bold)
+                Text(delayText(delay),color=Mint,fontSize=20.sp,fontWeight=FontWeight.Bold)
             }
-            Slider(value=state.delayMs.toFloat(),onValueChange={player.configure(delayMs=it.roundToInt())},
-                valueRange=-250f..250f,modifier=Modifier.semantics {contentDescription="Сдвиг звука в миллисекундах"})
-            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
-                TextButton(onClick={player.configure(state.delayMs-1)},enabled=state.delayMs > -250) {Text("−1 мс")}
-                TextButton(onClick={player.configure(0)}) {Text("Сбросить")}
-                TextButton(onClick={player.configure(state.delayMs+1)},enabled=state.delayMs < 250) {Text("+1 мс")}
+            Slider(value=delay.toFloat(),onValueChange={preview=it.roundToInt()},
+                onValueChangeFinished={
+                    preview?.let { player.configure(delayMs=it) }
+                    preview=null
+                },
+                valueRange=-250f..250f,modifier=Modifier.semantics {
+                    contentDescription="Сдвиг звука в миллисекундах"
+                    stateDescription=when {
+                        delay < 0 -> "${-delay} мс раньше"
+                        delay > 0 -> "${delay} мс позже"
+                        else -> "0 мс"
+                    }
+                })
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val compact = maxWidth < 240.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+                @Composable fun Reset() {
+                    TextButton(onClick={player.configure(0)}) { Text("Сбросить") }
+                }
+                Column(horizontalAlignment=Alignment.CenterHorizontally) {
+                    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
+                        val nudge = if (compact) Modifier.weight(1f) else Modifier
+                        TextButton(onClick={player.configure(state.delayMs-1)},modifier=nudge,enabled=state.delayMs > -250) {Text("−1 мс")}
+                        if (!compact) Reset()
+                        TextButton(onClick={player.configure(state.delayMs+1)},modifier=nudge,enabled=state.delayMs < 250) {Text("+1 мс")}
+                    }
+                    if (compact) Reset()
+                }
             }
             Info("Если этот телефон играет раньше, сдвиньте вправо. Если позже — влево. Для проверки включите ритм.")
             if (state.playing) Action("Пауза",Mark.PAUSE,filled=false) { player.pause() }

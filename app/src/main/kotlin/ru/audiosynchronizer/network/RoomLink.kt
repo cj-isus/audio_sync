@@ -1,5 +1,6 @@
 package ru.audiosynchronizer.network
 
+import android.os.SystemClock
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -59,7 +60,10 @@ class RoomLink(
     val isHost get() = target == null
     val online get() = state.value.step == LinkStep.ONLINE
     val rttNs get() = state.value.rttNs
-    val offsetNs get() = if (isHost) 0L else clock.offsetAt(System.nanoTime())
+    // Both endpoints can sleep independently on pause. Keep one timebase from packet
+    // stamping through the Android media session and the native output callback.
+    fun localTimeNs(): Long = SystemClock.elapsedRealtimeNanos()
+    val offsetNs get() = if (isHost) 0L else clock.offsetAt(localTimeNs())
 
     fun search() {
         reset()
@@ -93,7 +97,8 @@ class RoomLink(
         val cert = identity ?: return
         val token = ++generation
         val resume = trusted != null
-        val link = ConnectionManager(cert, target, if (isHost) "Первый телефон" else "Второй телефон", trusted)
+        val link = ConnectionManager(cert, target, if (isHost) "Первый телефон" else "Второй телефон",
+            trusted, ::localTimeNs)
         connection?.close()
         connection = link
         clock = ClockSynchronizer()
@@ -180,12 +185,12 @@ class RoomLink(
         state.value = state.value.copy(step = LinkStep.SYNC, code = "")
         armTimeout(17_000, "Не удалось сверить часы. Попробуйте сеть с меньшей задержкой.")
         if (!isHost) {
-            lastGoodSample = System.nanoTime()
+            lastGoodSample = localTimeNs()
             probes = scope.launch {
                 while (isActive) {
                     // Audio blocks can queue probes behind them. A large file is still
                     // making progress while these high-RTT samples are being filtered.
-                    if (System.nanoTime() - maxOf(lastGoodSample, lastDataAt) > 12 * SECOND) {
+                    if (localTimeNs() - maxOf(lastGoodSample, lastDataAt) > 12 * SECOND) {
                         connection?.close()
                         break
                     }
@@ -215,10 +220,10 @@ class RoomLink(
             is Pong -> {
                 checkWire(!isHost && (online || state.value.step == LinkStep.SYNC))
                 if (clock.observe(msg.t1, msg.t2, msg.t3, now)) {
-                    lastGoodSample = now
                     val quality = Quality(clock.roundTripNs, clock.count, clock.jitterNs)
                     state.value = state.value.copy(rttNs = quality.rttNs, samples = quality.samples, jitterNs = quality.jitterNs)
                     if (clock.ready) {
+                        lastGoodSample = now
                         send(quality)
                         onlineNow()
                     }

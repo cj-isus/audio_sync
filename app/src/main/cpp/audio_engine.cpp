@@ -7,7 +7,8 @@
 namespace {
 int64_t nowNs() {
     timespec stamp{};
-    clock_gettime(CLOCK_MONOTONIC, &stamp);
+    // Same epoch as SystemClock.elapsedRealtimeNanos(), including time in suspend.
+    clock_gettime(CLOCK_BOOTTIME, &stamp);
     return stamp.tv_sec * 1000000000LL + stamp.tv_nsec;
 }
 int64_t nanos(int64_t frames, int rate) {
@@ -39,17 +40,18 @@ void Playback::sampleClock(oboe::AudioStream &stream) {
         failed.store(true);
         return;
     }
-    const auto stamp = stream.getTimestamp(CLOCK_MONOTONIC);
+    const auto stamp = stream.getTimestamp(CLOCK_BOOTTIME);
+    if (!clock_.fresh(nowNs())) latencyNs.store(-1);
     if (!stamp) return;
     const auto point = stamp.value();
     const int hz = stream.getSampleRate();
     const int64_t origin = point.timestamp - nanos(point.position, hz);
-    const int64_t latency = origin + nanos(stream.getFramesWritten(), hz) - nowNs();
+    const auto written = stream.getFramesWritten();
+    const auto now = nowNs();
+    const int64_t latency = origin + nanos(written, hz) - now;
     if (point.position < 0 || latency < -5000000 || latency > 1500000000) return;
-    latencyNs.store(std::max<int64_t>(latency, 0));
-    const auto previous = hardwareOrigin_.load();
-    hardwareOrigin_.store(previous == 0 || std::abs(origin - previous) > 20000000
-        ? origin : previous + (origin - previous) / 5);
+    if (clock_.observe(now, point.position, point.timestamp, origin))
+        latencyNs.store(std::max<int64_t>(latency, 0));
 }
 
 oboe::DataCallbackResult Playback::onAudioReady(oboe::AudioStream *stream, void *data, int32_t frames) {
@@ -61,15 +63,10 @@ oboe::DataCallbackResult Playback::onAudioReady(oboe::AudioStream *stream, void 
     const int rate = stream->getSampleRate();
     const int64_t now = nowNs();
     const int64_t elapsed = nanos(localFrames_, rate);
-    const int64_t estimate = now + nanos(std::max(frames, stream->getFramesPerBurst() * 2), rate) - elapsed;
-    if (fallbackOrigin_ == 0 || std::abs(estimate - fallbackOrigin_) > 30000000)
-        fallbackOrigin_ = estimate;
-    else fallbackOrigin_ += (estimate - fallbackOrigin_) / 40;
-    const int64_t hw = hardwareOrigin_.load();
-    const int64_t at = hw != 0 && hw + elapsed >= now - 10000000 && hw + elapsed < now + 1500000000
-        ? hw + elapsed : fallbackOrigin_ + elapsed;
+    const auto defaultDelay = nanos(std::max(frames, stream->getFramesPerBurst() * 2), rate);
+    const int64_t at = clock_.presentation(now, elapsed, defaultDelay);
     auto *output = static_cast<float *>(data);
-    renderer_.render(output, frames, rate, at, current_);
+    renderer_.render(output, frames, at, current_);
     localFrames_ += frames;
     positionNs.store(renderer_.cursorNs());
     callbacks.fetch_add(1);
@@ -108,6 +105,7 @@ bool AudioEngine::open(int fd, int64_t length, int rate, int channels) {
     }
     if (stream->getChannelCount() != 2 || stream->getSampleRate() <= 0 ||
         stream->getFormat() != oboe::AudioFormat::Float) return false;
+    playback->prepareOutput(stream->getSampleRate());
     stream->setBufferSizeInFrames(stream->getFramesPerBurst() * 3);
     return stream->requestStart() == oboe::Result::OK;
 }
@@ -123,7 +121,9 @@ int32_t AudioEngine::checkBuffer() {
         const auto size = stream->getBufferSizeInFrames();
         const auto limit = std::min(stream->getBufferCapacityInFrames(), burst * 8);
         if (burst > 0 && size > 0 && size < limit) {
-            stream->setBufferSizeInFrames(std::min(limit, size + burst));
+            const auto changed = stream->setBufferSizeInFrames(std::min(limit, size + burst));
+            if (changed && changed.value() > size)
+                playback->bufferGrew(nanos(changed.value() - size, stream->getSampleRate()));
         }
     }
     xruns_ = count.value();

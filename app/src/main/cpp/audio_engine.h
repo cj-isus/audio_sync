@@ -1,6 +1,7 @@
 #pragma once
 
 #include "drift_corrector.h"
+#include "output_clock.h"
 #include <oboe/Oboe.h>
 #include <atomic>
 #include <memory>
@@ -15,7 +16,9 @@ public:
     oboe::DataCallbackResult onAudioReady(oboe::AudioStream *, void *, int32_t) override;
     void onErrorBeforeClose(oboe::AudioStream *, oboe::Result) override { failed.store(true); }
     void schedule(Schedule plan);
+    void prepareOutput(int deviceRate) { renderer_.prepareOutput(deviceRate); }
     void sampleClock(oboe::AudioStream &stream);
+    void bufferGrew(int64_t extraNs) { clock_.bufferGrew(extraNs); }
     std::atomic<bool> failed{false};
     std::atomic<int64_t> positionNs{0};
     std::atomic<int64_t> latencyNs{-1};
@@ -28,9 +31,8 @@ private:
     std::atomic<unsigned> sequence_{0};
     std::atomic<int64_t> revision_{0}, start_{0}, position_{0};
     std::atomic<int32_t> channel_{0};
-    std::atomic<int64_t> hardwareOrigin_{0};
+    OutputClock clock_;
     int64_t localFrames_ = 0;
-    int64_t fallbackOrigin_ = 0;
     Schedule current_;
 };
 

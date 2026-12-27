@@ -19,6 +19,7 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ru.audiosynchronizer.BuildConfig
 import ru.audiosynchronizer.R
 import ru.audiosynchronizer.sync.Role
 import ru.audiosynchronizer.sync.SyncSession
@@ -98,7 +99,7 @@ fun PrivacyPage(back: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     Page {
         TopBar("Конфиденциальность",back)
-        Heading("Звук остаётся в паре", "Аудиосинхронизатор · версия 3.0")
+        Heading("Звук остаётся в паре", "Аудиосинхронизатор · версия ${BuildConfig.VERSION_NAME}")
         Paragraph("Что передаётся","Для поиска в локальной сети видны адрес, порт и случайное имя пары. После сверки кода телефоны передают название выбранной записи, её звук, технические параметры и команды плеера по защищённому соединению TLS.")
         Paragraph("Кто получает данные","Файл выбираете вы. Передавайте записи только доверенному собеседнику и только если у вас есть такое право. Приложение не отправляет аудио разработчику, не содержит рекламы, регистрации и аналитики.")
         Paragraph("Где хранятся записи","Для работы плеера создаётся временная копия в закрытой папке приложения. Она удаляется при замене трека или завершении сеанса. После аварийного закрытия остатки очищаются при следующем запуске. Очистить их можно и в настройках Android.")

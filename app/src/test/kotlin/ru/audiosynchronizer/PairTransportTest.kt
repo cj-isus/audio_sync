@@ -11,9 +11,75 @@ import java.net.*
 import java.util.concurrent.*
 
 class PairTransportTest {
+    @Test fun resumeRequiresAnExplicitCapabilityOnEachConnection() = runBlocking {
+        val host = PeerTls.create()
+        val guest = PeerTls.create()
+        for (name in listOf("Guest [R1]", "Guest", "Guest [R10]")) {
+            val server = ConnectionManager(host, null, "Host", guest.pin, System::nanoTime, port = 0)
+            val port = CompletableDeferred<Int>()
+            val welcome = CompletableDeferred<Pair<String, Boolean>>()
+            val job = launch(Dispatchers.IO) {
+                server.run({ port.complete(it) }, { _, _, shown ->
+                    welcome.complete(shown to server.supportsResume)
+                }, { msg, _ -> assertEquals(Message.Leave, msg) })
+            }
+            try {
+                val number = withTimeout(5000) { port.await() }
+                Socket(InetAddress.getLoopbackAddress(), number).use { client ->
+                    client.soTimeout = 5000
+                    val link = guest.open(client, false, host.pin)
+                    val input = DataInputStream(link.socket.inputStream)
+                    val output = DataOutputStream(link.socket.outputStream)
+                    MessageCodec.write(output, Message.Hello(name))
+                    assertEquals(Message.Hello("Host [R1]"), MessageCodec.read(input))
+                    val expected = if (name == "Guest [R1]") "Guest" to true else name to false
+                    assertEquals(expected, withTimeout(5000) { welcome.await() })
+                    MessageCodec.write(output, Message.Leave)
+                    withTimeout(5000) { job.join() }
+                }
+            } finally {
+                server.close()
+            }
+        }
+    }
+
+    @Test fun delayedWakeUsesTheSameClockForPingAndPong() = runBlocking {
+        val guest = PeerTls.create()
+        val now = java.util.concurrent.atomic.AtomicLong(920 * SECOND)
+        val server = ConnectionManager(PeerTls.create(), null, "Host", guest.pin, now::get, port = 0)
+        val port = CompletableDeferred<Int>()
+        val job = launch(Dispatchers.IO) {
+            server.run({ port.complete(it) }, { _, _, _ -> }, { packet, _ ->
+                assertEquals(Message.Leave, packet)
+            })
+        }
+        try {
+            val number = withTimeout(5000) { port.await() }
+            Socket(InetAddress.getLoopbackAddress(), number).use { client ->
+                client.soTimeout = 5000
+                val link = guest.open(client, false, null)
+                val input = DataInputStream(link.socket.inputStream)
+                val output = DataOutputStream(link.socket.outputStream)
+                MessageCodec.write(output, Message.Hello("Guest"))
+                assertTrue(MessageCodec.read(input) is Message.Hello)
+                for (gap in listOf(450, 950, 3500)) {
+                    val awake = now.addAndGet(gap * MS)
+                    MessageCodec.write(output, Message.Ping(101))
+                    var reply = MessageCodec.read(input)
+                    while (reply == Message.Heartbeat) reply = MessageCodec.read(input)
+                    assertEquals(Message.Pong(101, awake, awake), reply)
+                }
+                MessageCodec.write(output, Message.Leave)
+                withTimeout(5000) { job.join() }
+            }
+        } finally {
+            server.close()
+        }
+    }
+
     @Test fun silentPeerStopsActivePlaybackBeforeTheIdleSocketTimeout() = runBlocking {
         val guest = PeerTls.create()
-        val server = ConnectionManager(PeerTls.create(), null, "Host", guest.pin, port = 0)
+        val server = ConnectionManager(PeerTls.create(), null, "Host", guest.pin, System::nanoTime, port = 0)
         val port = CompletableDeferred<Int>()
         val linked = CompletableDeferred<Unit>()
         val job = launch(Dispatchers.IO) {

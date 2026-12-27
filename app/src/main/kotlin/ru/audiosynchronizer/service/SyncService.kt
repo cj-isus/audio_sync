@@ -96,9 +96,12 @@ class SyncService : Service() {
             if (view.play) actions = actions or PlaybackState.ACTION_PLAY
             if (role != Role.LISTENER && (view.pause || view.play)) actions = actions or PlaybackState.ACTION_SEEK_TO
             val playing = state.phase == Phase.PLAYING
+            // A network status update can trigger render between two audio ticks.
+            // Publish the time that belongs to this position, not the repaint time.
+            val sampledAt = if (playing && state.sampledAtNs > 0) state.sampledAtNs / MS else now
             media.setPlaybackState(PlaybackState.Builder().setActions(actions)
                 .setState(if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
-                    position, if (playing) 1f else 0f).build())
+                    position, if (playing) 1f else 0f, sampledAt).build())
             lastPosition = position
             lastUpdate = now
         }

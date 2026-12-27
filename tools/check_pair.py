@@ -48,14 +48,22 @@ def install(serial: str, apk: Path, test: Path) -> None:
             raise RuntimeError(result)
     command("-s", serial, "shell", "am", "force-stop", PACKAGE)
     # Only the test's own status files are reset. Never clear application data.
+    cleanup_events(serial)
+
+
+def cleanup_events(serial: str) -> None:
     command("-s", serial, "shell", "run-as", PACKAGE, "rm", "-f",
             "files/pair-events", "files/pair-approve")
 
 
-def invoke(serial: str, role: str, address: str | None = None, pin: str | None = None) -> str:
+def invoke(serial: str, role: str, address: str | None = None, pin: str | None = None,
+           interrupt_transfer: bool = False) -> str:
     extra = ["-e", "address", address, "-e", "pin", pin] if address and pin else []
+    if interrupt_transfer:
+        extra += ["-e", "interruptTransfer", "1"]
     return command("-s", serial, "shell", "am", "instrument", "-w", "-r", "-e", "pair", "1",
-                   "-e", "class", f"ru.audiosynchronizer.PairTest#{role}", *extra, TEST, timeout=235)
+                   "-e", "class", f"ru.audiosynchronizer.PairTest#{role}", *extra, TEST,
+                   timeout=660 if interrupt_transfer else 360)
 
 
 def events(serial: str) -> list[str]:
@@ -99,6 +107,8 @@ def main() -> int:
     parser.add_argument("--host")
     parser.add_argument("--listener")
     parser.add_argument("--address", help="IPv4 первого телефона, если у него несколько интерфейсов")
+    parser.add_argument("--interrupt-transfer", action="store_true",
+                        help="Дополнительно прервать передачу тестового файла три раза и проверить докачку")
     parser.add_argument("--app", type=Path, default=ROOT/"audio-debug.apk")
     parser.add_argument("--tests", type=Path, default=ROOT/"audio-tests.apk")
     parser.add_argument("--results", type=Path, default=ROOT/"results")
@@ -127,17 +137,17 @@ def main() -> int:
             result.result()
         installed = True
         print("Запускаю первый телефон…", flush=True)
-        jobs.append(pool.submit(invoke,a,"host"))
+        jobs.append(pool.submit(invoke,a,"host",interrupt_transfer=opts.interrupt_transfer))
         _, address, pin = wait_event(a,"LISTEN",jobs[0])
         address = opts.address or address
         if not ipaddress.IPv4Address(address).is_private or not re.fullmatch(r"[a-f0-9]{64}",pin):
             raise RuntimeError("Проверьте Wi-Fi. Укажите адрес первого телефона через --address.")
         print("Соединяю устройства…", flush=True)
-        jobs.append(pool.submit(invoke,b,"listener",address,pin))
+        jobs.append(pool.submit(invoke,b,"listener",address,pin,opts.interrupt_transfer))
         codes = [wait_event(d,"VERIFY",j,companion=jobs[1-i])[1] for i,(d,j) in enumerate(zip(pair,jobs))]
         if codes[0] != codes[1] or not re.fullmatch(r"\d{6}",codes[0]):
             raise RuntimeError("Коды не совпали. Передача запрещена.")
-        print("Коды совпали. Проверяю отмену, звук, паузу, перемотку, возврат и повтор трека…", flush=True)
+        print("Коды совпали. Проверяю отмену, звук, паузу, перемотку, возврат и очистку кэша тестового трека…", flush=True)
         for d in pair:
             command("-s", d, "shell", "run-as", PACKAGE, "sh", "-c",
                     "'echo " + codes[0] + " > files/pair-approve'")
@@ -150,10 +160,20 @@ def main() -> int:
             if "OK (1 test)" not in job.result():
                 raise RuntimeError("Ошибка Android-теста. " + job.result()[-1600:])
         data = [summary(events(d)) for d in pair]
+        if opts.interrupt_transfer:
+            parts = [row.get("PARTIAL", {}) for row in data]
+            if ("RETRY_LIMIT" not in data[0] or parts[0] != parts[1] or
+                    not 0 < parts[0].get("offset", 0) <= parts[0].get("total", 0)):
+                raise RuntimeError("Не подтверждена докачка после трёх разрывов соединения.")
+            if any(not row.get("TAIL", {}).get("signal") for row in data):
+                raise RuntimeError("Нет сигнала после перемотки с конца записи.")
         if any("PASS" not in row or not row.get("HASH") for row in data) or data[0]["HASH"] != data[1]["HASH"]:
             raise RuntimeError("Недостаточно данных или разные контрольные суммы.")
         if "CANCELLED" not in data[0] or any(not row.get("REPLAY",{}).get("signal") for row in data):
             raise RuntimeError("Не подтверждена отмена или повторный запуск.")
+        if any("CLEARED" not in row or "RECOVERED" not in row or
+               not row.get("RELOADED", {}).get("signal") for row in data):
+            raise RuntimeError("Не подтверждено восстановление после удаления тестовой копии.")
         for step in ("PAUSED", "RESTORED", "ENDED"):
             positions = [item.get(step, {}).get("pos") for item in data]
             if None in positions or positions[0] != positions[1]:
@@ -165,7 +185,11 @@ def main() -> int:
         if installed:
             report["devices"] = [summary(events(d)) for d in pair]
             for d in pair:
-                command("-s", d, "shell", "am", "force-stop", PACKAGE, check=False)
+                try:
+                    command("-s", d, "shell", "am", "force-stop", PACKAGE)
+                    cleanup_events(d)
+                except (RuntimeError, OSError, subprocess.SubprocessError):
+                    print("Не удалось удалить временные файлы теста. Переподключите устройство и удалите тестовые пакеты.", file=sys.stderr)
         pool.shutdown(wait=False, cancel_futures=True)
         out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n",encoding="utf-8")
         print("Отчёт —", out)

@@ -13,7 +13,7 @@ class WireTest {
     @Test fun allMessagesSurviveFragmentation() {
         val frames = listOf(Hello("Телефон"),Confirm,Leave,Heartbeat,Ping(1),Pong(1,2,3),Quality(6000,9,500),
             Offer(track),Accept,Data(bytes),End,Ready(track.hash),Clear,Prime(9),Primed(9),
-            Anchor(Timeline(9,88,17,true)),Ack(9),Pause,Problem(Fault.FOCUS))
+            Anchor(Timeline(9,88,17,true)),Ack(9),Pause,Problem(Fault.FOCUS),Resume(track.bytes))
         val sink = ByteArrayOutputStream()
         val out = DataOutputStream(sink)
         frames.forEach { MessageCodec.write(out,it) }
@@ -46,6 +46,29 @@ class WireTest {
         val raw = out.toByteArray()
         for (cut in raw.indices)
             assertThrows(EOFException::class.java) { MessageCodec.read(DataInputStream(raw.copyOf(cut).inputStream())) }
+    }
+
+    @Test fun resumeHasItsOwnBoundedFrameAndKeepsLegacyAccept() {
+        val out = ByteArrayOutputStream()
+        val wire = DataOutputStream(out)
+        MessageCodec.write(wire, Accept)
+        MessageCodec.write(wire, Resume(MAX_TRACK_BYTES))
+        val raw = out.toByteArray()
+        assertEquals(10, raw.size)
+        assertEquals(9, raw[0].toInt())
+        assertEquals(20, raw[1].toInt())
+        for (cut in 1 until raw.size) {
+            val input = DataInputStream(raw.copyOfRange(1, cut).inputStream())
+            assertThrows(EOFException::class.java) { MessageCodec.read(input) }
+        }
+        for (offset in listOf(-2L, 0L, 1L, MAX_TRACK_BYTES + 2, Long.MAX_VALUE)) {
+            out.reset()
+            wire.writeByte(20)
+            wire.writeLong(offset)
+            assertThrows(ProtocolError::class.java) {
+                MessageCodec.read(DataInputStream(out.toByteArray().inputStream()))
+            }
+        }
     }
 
     @Test fun invalidMetadataIsRejectedBeforeAllocation() {

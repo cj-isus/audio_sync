@@ -70,6 +70,11 @@ data class Track(
     }
     val frames: Long get() = bytes / (2 * channels)
     val durationNs: Long get() = frames * SECOND / rate
+
+    // Data frames are full blocks except for the very last one. If End alone was
+    // lost, asking for exactly bytes avoids replaying any audio.
+    fun canResumeAt(offset: Long): Boolean =
+        offset in 1..bytes && (offset == bytes || offset % CHUNK_BYTES == 0L)
 }
 
 enum class Output { BOTH, LEFT, RIGHT }
@@ -93,6 +98,9 @@ sealed interface Message {
     data class Quality(val rttNs: Long, val samples: Int, val jitterNs: Long) : Message
     data class Offer(val track: Track) : Message
     data object Accept : Message
+    data class Resume(val offset: Long) : Message {
+        init { checkWire(offset in 1..MAX_TRACK_BYTES && offset % 2 == 0L) }
+    }
     data class Data(val bytes: ByteArray) : Message
     data object End : Message
     data class Ready(val hash: String) : Message
