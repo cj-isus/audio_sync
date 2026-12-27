@@ -1,114 +1,90 @@
 package ru.audiosynchronizer.protocol
 
-import kotlinx.serialization.SerializationException
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
-import java.io.IOException
-import java.io.InputStream
-import java.io.OutputStream
-import java.nio.ByteBuffer
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import ru.audiosynchronizer.protocol.Message.*
 
+/** One reader and one writer per TLS stream. Control records have a fixed layout.
+ * Variable length fields are bounded before allocation, including under fragmentation.
+ */
 object MessageCodec {
+    const val MAGIC = 0x41535933 // ASY3
 
-    private val json = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-        isLenient = true
+    private fun DataOutputStream.label(value: String) {
+        val raw = value.toByteArray(Charsets.UTF_8)
+        checkWire(raw.size in 1..512)
+        writeShort(raw.size)
+        write(raw)
     }
 
-    private const val HEADER_SIZE = 5
-    private const val MAX_PAYLOAD_SIZE = 65535
+    private fun DataInputStream.label(): String {
+        val length = readUnsignedShort()
+        checkWire(length in 1..512)
+        return String(ByteArray(length).also { readFully(it) }, Charsets.UTF_8)
+    }
 
-    fun encode(msg: Message): ByteArray {
-        val type: Byte = when (msg) {
-            is Message.Hello -> 0x01
-            is Message.TimelineAnchor -> 0x02
-            is Message.ClockSync -> 0x03
-            is Message.Control -> 0x04
-            is Message.FileMeta -> 0x05
-            is Message.Heartbeat -> 0x06
-            is Message.WireChunkMsg -> 0x07
+    fun write(out: DataOutputStream, msg: Message) = with(out) {
+        when (msg) {
+            is Hello -> { writeByte(1); label(msg.name) }
+            Confirm -> writeByte(2)
+            Leave -> writeByte(3)
+            Heartbeat -> writeByte(4)
+            is Ping -> { writeByte(5); writeLong(msg.t1) }
+            is Pong -> { writeByte(6); writeLong(msg.t1); writeLong(msg.t2); writeLong(msg.t3) }
+            is Quality -> { writeByte(7); writeLong(msg.rttNs); writeInt(msg.samples); writeLong(msg.jitterNs) }
+            is Offer -> {
+                writeByte(8)
+                with(msg.track) { label(title); writeInt(rate); writeByte(channels); writeLong(bytes); label(hash) }
+            }
+            Accept -> writeByte(9)
+            is Data -> {
+                checkWire(msg.bytes.size in 1..CHUNK_BYTES)
+                writeByte(10); writeInt(msg.bytes.size); write(msg.bytes)
+            }
+            End -> writeByte(11)
+            is Ready -> { writeByte(12); label(msg.hash) }
+            Clear -> writeByte(13)
+            is Prime -> { writeByte(14); writeLong(msg.revision) }
+            is Primed -> { writeByte(15); writeLong(msg.revision) }
+            is Anchor -> {
+                writeByte(16)
+                with(msg.timeline) { writeLong(revision); writeLong(atNs); writeLong(fromNs); writeBoolean(playing) }
+            }
+            is Ack -> { writeByte(17); writeLong(msg.revision) }
+            Pause -> writeByte(18)
+            is Problem -> { writeByte(19); writeByte(msg.reason.ordinal) }
         }
-        val payload = json.encodeToString(msg).toByteArray(Charsets.UTF_8)
-        require(payload.size <= MAX_PAYLOAD_SIZE) { "Payload too large: ${payload.size}" }
-        val buf = ByteBuffer.allocate(HEADER_SIZE + payload.size)
-        buf.put(type)
-        buf.putShort(payload.size.toShort())
-        buf.putShort(0)
-        buf.put(payload)
-        return buf.array()
+        flush()
     }
 
-    fun decode(data: ByteArray, offset: Int = 0, length: Int = data.size): Message? {
-        if (length < HEADER_SIZE) return null
-        val buf = ByteBuffer.wrap(data, offset, length)
-        val type = buf.get()
-        val payloadLen = buf.short.toInt() and 0xFFFF
-        buf.short
-
-        if (payloadLen <= 0 || payloadLen > MAX_PAYLOAD_SIZE) return null
-        if (length < HEADER_SIZE + payloadLen) return null
-
-        val payloadBytes = ByteArray(payloadLen)
-        buf.get(payloadBytes)
-        val payloadJson = String(payloadBytes, Charsets.UTF_8)
-
-        return decodePayload(type, payloadJson)
-    }
-
-    fun readMessage(input: InputStream): Message? {
-        return try {
-            val header = ByteArray(HEADER_SIZE)
-            var totalRead = 0
-            while (totalRead < HEADER_SIZE) {
-                val n = input.read(header, totalRead, HEADER_SIZE - totalRead)
-                if (n < 0) return null
-                totalRead += n
+    fun read(input: DataInputStream): Message = with(input) {
+        when (readUnsignedByte()) {
+            1 -> Hello(displayTitle(label()).take(48))
+            2 -> Confirm
+            3 -> Leave
+            4 -> Heartbeat
+            5 -> Ping(readLong())
+            6 -> Pong(readLong(), readLong(), readLong())
+            7 -> Quality(readLong(), readInt(), readLong()).also {
+                checkWire(it.rttNs in 0..SECOND && it.samples in 0..100 && it.jitterNs in 0..SECOND)
             }
-
-            val buf = ByteBuffer.wrap(header)
-            val type = buf.get()
-            val payloadLen = buf.short.toInt() and 0xFFFF
-            buf.short
-
-            if (payloadLen <= 0 || payloadLen > MAX_PAYLOAD_SIZE) return null
-
-            val payload = ByteArray(payloadLen)
-            totalRead = 0
-            while (totalRead < payloadLen) {
-                val n = input.read(payload, totalRead, payloadLen - totalRead)
-                if (n < 0) return null
-                totalRead += n
+            8 -> Offer(Track(label(), readInt(), readUnsignedByte(), readLong(), label()))
+            9 -> Accept
+            10 -> {
+                val n = readInt()
+                checkWire(n in 1..CHUNK_BYTES)
+                Data(ByteArray(n).also { readFully(it) })
             }
-
-            val payloadJson = String(payload, Charsets.UTF_8)
-            decodePayload(type, payloadJson)
-        } catch (e: IOException) {
-            null
-        }
-    }
-
-    fun writeMessage(output: OutputStream, msg: Message) {
-        output.write(encode(msg))
-        output.flush()
-    }
-
-    private fun decodePayload(type: Byte, payloadJson: String): Message? {
-        return try {
-            when (type) {
-                0x01.toByte() -> json.decodeFromString<Message.Hello>(payloadJson)
-                0x02.toByte() -> json.decodeFromString<Message.TimelineAnchor>(payloadJson)
-                0x03.toByte() -> json.decodeFromString<Message.ClockSync>(payloadJson)
-                0x04.toByte() -> json.decodeFromString<Message.Control>(payloadJson)
-                0x05.toByte() -> json.decodeFromString<Message.FileMeta>(payloadJson)
-                0x06.toByte() -> json.decodeFromString<Message.Heartbeat>(payloadJson)
-                0x07.toByte() -> json.decodeFromString<Message.WireChunkMsg>(payloadJson)
-                else -> null
-            }
-        } catch (e: SerializationException) {
-            null
-        } catch (e: IllegalArgumentException) {
-            null
+            11 -> End
+            12 -> Ready(label())
+            13 -> Clear
+            14 -> Prime(readLong())
+            15 -> Primed(readLong())
+            16 -> Anchor(Timeline(readLong(), readLong(), readLong(), readBoolean()))
+            17 -> Ack(readLong())
+            18 -> Pause
+            19 -> Problem(Fault.entries.getOrNull(readUnsignedByte()) ?: throw ProtocolError())
+            else -> throw ProtocolError()
         }
     }
 }

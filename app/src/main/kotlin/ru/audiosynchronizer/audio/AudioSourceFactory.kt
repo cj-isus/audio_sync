@@ -2,137 +2,75 @@ package ru.audiosynchronizer.audio
 
 import android.content.Context
 import android.net.Uri
-import android.util.Log
+import android.provider.OpenableColumns
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import ru.audiosynchronizer.network.PreparedTrack
+import ru.audiosynchronizer.network.RESERVE
+import ru.audiosynchronizer.network.SpaceError
+import ru.audiosynchronizer.protocol.CHUNK_BYTES
+import ru.audiosynchronizer.protocol.MAX_TRACK_BYTES
 import java.io.File
-import java.io.FileOutputStream
-import java.security.MessageDigest
 
 object AudioSourceFactory {
-
-    private const val TAG = "AudioSourceFactory"
-
-    private val WAV_EXTENSIONS = setOf("wav", "wave", "pcm")
-    private val MEDIA_CODEC_EXTENSIONS = setOf("mp3", "flac", "ogg", "aac", "m4a", "opus", "wma", "3gp", "amr")
-
-    fun create(
-        context: Context,
-        uri: Uri,
-        targetSampleRate: Int = 48000,
-        targetChannels: Int = 2
-    ): AudioSource {
-        val fileName = getFileName(context, uri)
-        val extension = fileName.substringAfterLast('.', "").lowercase()
-
-        return when {
-            extension in WAV_EXTENSIONS -> {
-                PcmFileReader(context, uri, targetSampleRate, targetChannels)
+    /** Runs on IO. An OpenDocument grant covers only the document selected by the user. */
+    suspend fun prepare(context: Context, dir: File, uri: Uri?, progress: (Float) -> Unit): PreparedTrack {
+        val task = currentCoroutineContext()
+        if (uri == null) {
+            return PcmSink(dir, CheckSignal.TITLE).use { sink ->
+                CheckSignal.write(sink) { task.ensureActive() }
+                sink.finish()
             }
-            extension in MEDIA_CODEC_EXTENSIONS -> {
-                val cachedFile = copyToCache(context, uri)
-                val cachedUri = Uri.fromFile(cachedFile)
-                try {
-                    MediaCodecDecoder(context, cachedUri, targetSampleRate, targetChannels)
-                } catch (e: Exception) {
-                    Log.w(TAG, "MediaCodec failed for $extension, falling back to PcmFileReader", e)
-                    PcmFileReader(context, uri, targetSampleRate, targetChannels)
-                }
-            }
-            else -> {
-                try {
-                    val cachedFile = copyToCache(context, uri)
-                    val cachedUri = Uri.fromFile(cachedFile)
-                    MediaCodecDecoder(context, cachedUri, targetSampleRate, targetChannels)
-                } catch (e: Exception) {
-                    throw IllegalArgumentException("Unsupported audio format: $extension", e)
+        }
+        if (uri.scheme != "content") throw AudioProblem("Откройте файл через системное окно Android.")
+        val resolver = context.contentResolver
+        var title = "Аудиофайл"
+        var size = -1L
+        runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use {
+                if (it.moveToFirst()) {
+                    val nameCol = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeCol = it.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameCol >= 0) title = it.getString(nameCol) ?: title
+                    if (sizeCol >= 0 && !it.isNull(sizeCol)) size = it.getLong(sizeCol)
                 }
             }
         }
-    }
-
-    private fun getFileName(context: Context, uri: Uri): String {
-        val raw = context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val nameIdx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-            if (cursor.moveToFirst() && nameIdx >= 0) cursor.getString(nameIdx) else uri.lastPathSegment ?: "unknown"
-        } ?: uri.lastPathSegment ?: "unknown"
-        return sanitizeFileName(raw)
-    }
-
-    private fun sanitizeFileName(name: String): String {
-        return name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-    }
-
-    @Synchronized
-    private fun copyToCache(context: Context, uri: Uri): File {
-        val fileName = getFileName(context, uri)
-        val cacheDir = File(context.cacheDir, "audio_cache")
-        if (!cacheDir.exists()) cacheDir.mkdirs()
-        val outFile = File(cacheDir, fileName)
-
-        if (outFile.exists() && outFile.length() > 0 && verifyCacheFile(context, uri, outFile)) {
-            return outFile
-        }
-
-        val tmpFile = File(cacheDir, "$fileName.tmp")
+        if (size > MAX_TRACK_BYTES) throw AudioProblem("Выберите файл размером до 384 МиБ.")
+        if (size > 0 && dir.usableSpace < size + RESERVE) throw SpaceError()
+        val tmp = File.createTempFile("source-", ".audio", dir)
         try {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(tmpFile).use { output ->
-                    val buf = ByteArray(8192)
-                    var n: Int
-                    while (input.read(buf).also { n = it } > 0) {
-                        output.write(buf, 0, n)
+            val stream = resolver.openInputStream(uri) ?: throw AudioProblem("Нет доступа к файлу. Выберите его заново.")
+            stream.use { input ->
+                tmp.outputStream().use { out ->
+                    var count = 0L
+                    val bytes = ByteArray(CHUNK_BYTES)
+                    while (true) {
+                        task.ensureActive()
+                        val n = input.read(bytes)
+                        if (n < 0) break
+                        if (n == 0) throw AudioProblem("Чтение файла прервалось.")
+                        count += n
+                        if (count > MAX_TRACK_BYTES) throw AudioProblem("Выберите файл размером до 384 МиБ.")
+                        if (count % (1024 * 1024) < bytes.size && dir.usableSpace < RESERVE) throw SpaceError()
+                        out.write(bytes, 0, n)
+                        if (size > 0) progress(0.15f * (count.toFloat() / size).coerceAtMost(1f))
                     }
+                    if (count == 0L) throw AudioProblem("Файл пуст.")
+                    if (size > 0 && count != size) throw AudioProblem("Файл прочитан не полностью. Выберите его ещё раз.")
                 }
-            } ?: throw IllegalArgumentException("Cannot open URI: $uri")
-
-            if (outFile.exists()) outFile.delete()
-            if (!tmpFile.renameTo(outFile)) {
-                tmpFile.copyTo(outFile, overwrite = true)
-                tmpFile.delete()
             }
-        } catch (e: Exception) {
-            tmpFile.delete()
-            throw e
-        }
-
-        return outFile
-    }
-
-    private fun verifyCacheFile(context: Context, uri: Uri, cachedFile: File): Boolean {
-        return try {
-            val uriHash = computeHash(context, uri)
-            val fileHash = computeFileHash(cachedFile)
-            uriHash.isNotEmpty() && uriHash == fileHash
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private fun computeHash(context: Context, uri: Uri): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            val buf = ByteArray(8192)
-            var n: Int
-            while (input.read(buf).also { n = it } > 0) {
-                digest.update(buf, 0, n)
+            return PcmSink(dir, title).use { sink ->
+                val report: (Float) -> Unit = {
+                    task.ensureActive()
+                    progress(0.15f + 0.85f * it)
+                }
+                if (!PcmFileReader.tryRead(tmp, sink, report)) MediaCodecDecoder.decode(tmp, sink, report)
+                task.ensureActive()
+                sink.finish()
             }
-        } ?: return ""
-        return digest.digest().joinToString("") { "%02x".format(it) }
-    }
-
-    private fun computeFileHash(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buf = ByteArray(8192)
-            var n: Int
-            while (input.read(buf).also { n = it } > 0) {
-                digest.update(buf, 0, n)
-            }
+        } finally {
+            tmp.delete()
         }
-        return digest.digest().joinToString("") { "%02x".format(it) }
-    }
-
-    fun clearCache(context: Context) {
-        val cacheDir = File(context.cacheDir, "audio_cache")
-        if (cacheDir.exists()) cacheDir.deleteRecursively()
     }
 }

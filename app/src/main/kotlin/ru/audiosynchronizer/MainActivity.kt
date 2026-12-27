@@ -1,165 +1,76 @@
 package ru.audiosynchronizer
 
-import android.content.pm.PackageManager
 import android.os.Bundle
-import android.view.WindowManager
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.*
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.layout.*
-import androidx.compose.material3.SnackbarDuration
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.core.content.ContextCompat
-import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
-import dagger.hilt.android.AndroidEntryPoint
-import ru.audiosynchronizer.audio.AudioEngine
-import ru.audiosynchronizer.audio.PlaybackState
-import ru.audiosynchronizer.network.ConnectionManager
-import ru.audiosynchronizer.network.DiscoveryManager
-import ru.audiosynchronizer.network.HotspotManager
-import ru.audiosynchronizer.service.getRequiredPermissions
-import ru.audiosynchronizer.sync.ClockSynchronizer
-import ru.audiosynchronizer.sync.SyncSession
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import ru.audiosynchronizer.network.LinkStep
+import ru.audiosynchronizer.sync.*
 import ru.audiosynchronizer.ui.*
-import ru.audiosynchronizer.ui.theme.AudioSynchronizerTheme
+import ru.audiosynchronizer.ui.theme.*
 
-@AndroidEntryPoint
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
-        if (android.os.Build.VERSION.SDK_INT < 31) {
-            installSplashScreen()
-        }
-        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        setContent {
-            AudioSynchronizerTheme {
-                MainApp()
-            }
-        }
+        enableEdgeToEdge(SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
+        val session = (application as App).session
+        setContent { AudioSynchronizerTheme { MainApp(session) } }
     }
 }
 
-enum class AppMode { SELECT, LEADER, FOLLOWER }
-
 @Composable
-private fun MainApp() {
-    val context = LocalContext.current
-    val activity = context as? ComponentActivity
-    val engine = remember { AudioEngine(context) }
-    val clockSync = remember { ClockSynchronizer() }
-    val session = remember { SyncSession() }
-    val connection = remember { ConnectionManager() }
-    val discovery = remember { DiscoveryManager(context) }
-    val hotspot = remember { HotspotManager(context) }
-
-    var mode by remember { mutableStateOf(AppMode.SELECT) }
-    var permissionsRequested by remember { mutableStateOf(false) }
-    val snackbarHostState = remember { SnackbarHostState() }
-
-    val permLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { _ -> permissionsRequested = true }
-
-    LaunchedEffect(Unit) {
-        if (!permissionsRequested) {
-            val missing = getRequiredPermissions().filter {
-                ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
-            }
-            if (missing.isNotEmpty()) {
-                permLauncher.launch(missing.toTypedArray())
-            }
-            permissionsRequested = true
+private fun MainApp(session: SyncSession) {
+    val role by session.role.collectAsStateWithLifecycle()
+    val peer by session.link.status.collectAsStateWithLifecycle()
+    val player by session.player.status.collectAsStateWithLifecycle()
+    var page by rememberSaveable { mutableStateOf("") }
+    var leave by rememberSaveable { mutableStateOf(false) }
+    val screen = LocalView.current
+    LaunchedEffect(role, peer.step) {
+        if (role == Role.HOME || peer.step != LinkStep.ONLINE) {
+            if (page == "tune" && role != Role.SOLO) page = ""
+        }
+        if (role == Role.HOME) leave = false
+    }
+    DisposableEffect(role, peer.step) {
+        screen.keepScreenOn = role != Role.HOME && role != Role.SOLO &&
+            peer.step in setOf(LinkStep.WAIT, LinkStep.VERIFY, LinkStep.SYNC)
+        onDispose { screen.keepScreenOn = false }
+    }
+    val back: () -> Unit = {
+        when {
+            page.isNotEmpty() -> page = ""
+            role == Role.LISTENER && peer.step in setOf(LinkStep.FAILED, LinkStep.CONNECTING, LinkStep.VERIFY) ->
+                session.backToSearch()
+            peer.step == LinkStep.ONLINE || peer.step == LinkStep.RETURNING || player.playing || player.working -> leave = true
+            else -> session.leave()
         }
     }
-
-    val playbackState by engine.playbackState.collectAsState()
-    LaunchedEffect(playbackState) {
-        if (playbackState == PlaybackState.PLAYING) {
-            activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        } else {
-            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    BackHandler(enabled = role != Role.HOME || page.isNotEmpty()) { back() }
+    key(role, page) {
+        when {
+            page == "help" -> HelpPage(back, { page = "privacy" })
+            page == "privacy" -> PrivacyPage(back)
+            page == "tune" -> TuningPage(session, role, player, peer, back)
+            role == Role.HOME -> Home(session, player.notice, { page = "help" }, { page = "privacy" })
+            role == Role.SOLO || peer.step == LinkStep.ONLINE ->
+                PlayerScreen(session, role, player, peer, back) { page = "tune" }
+            else -> PairScreen(session, role, peer, back)
         }
     }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            engine.close()
-            clockSync.stop()
-            clockSync.cancelScope()
-            connection.stop()
-            connection.cancelScope()
-            discovery.stopAll()
-            hotspot.stopHotspot()
-        }
-    }
-
-    Box(modifier = Modifier.fillMaxSize()) {
-        AnimatedContent(
-            targetState = mode,
-            transitionSpec = {
-                if (targetState == AppMode.SELECT) {
-                    slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.Right, tween(300)) togetherWith
-                        slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.Left, tween(300))
-                } else {
-                    slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.Left, tween(300)) togetherWith
-                        slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.Right, tween(300))
-                }
-            },
-            label = "modeTransition"
-        ) { currentMode ->
-            when (currentMode) {
-                AppMode.SELECT -> ModeSelectScreen(
-                    onSelectLeader = { mode = AppMode.LEADER },
-                    onSelectFollower = { mode = AppMode.FOLLOWER }
-                )
-                AppMode.LEADER -> LeaderScreen(
-                    engine = engine,
-                    discovery = discovery,
-                    hotspot = hotspot,
-                    connection = connection,
-                    session = session,
-                    clockSync = clockSync,
-                    snackbarHostState = snackbarHostState,
-                    onBack = {
-                        discovery.stopAll()
-                        hotspot.stopHotspot()
-                        connection.stop()
-                        mode = AppMode.SELECT
-                    }
-                )
-                AppMode.FOLLOWER -> FollowerScreen(
-                    engine = engine,
-                    connection = connection,
-                    clockSync = clockSync,
-                    session = session,
-                    discovery = discovery,
-                    snackbarHostState = snackbarHostState,
-                    onBack = {
-                        discovery.stopDiscovery()
-                        connection.stop()
-                        session.reset()
-                        clockSync.stop()
-                        mode = AppMode.SELECT
-                    }
-                )
-            }
-        }
-
-        SnackbarHost(
-            hostState = snackbarHostState,
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-        )
-    }
+    if (leave) AlertDialog(
+        onDismissRequest = { leave = false },
+        title = { Text(if (role == Role.SOLO) "Закрыть плеер?" else "Завершить сеанс?") },
+        text = { Text("Звук остановится. Временная копия трека удалится, исходный файл останется на телефоне.") },
+        confirmButton = { TextButton(onClick = { leave = false; session.leave() }) { Text("Завершить", color=Coral) } },
+        dismissButton = { TextButton(onClick = { leave = false }) { Text("Остаться") } }
+    )
 }

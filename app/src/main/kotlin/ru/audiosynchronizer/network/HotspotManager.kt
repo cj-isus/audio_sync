@@ -1,151 +1,107 @@
 package ru.audiosynchronizer.network
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
-import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
 import android.os.Build
-import android.provider.Settings
-import android.util.Log
-import androidx.annotation.RequiresPermission
+import android.os.Handler
+import android.os.Looper
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-enum class HotspotError {
-    PERMISSION_DENIED,
-    TETHERING_DISALLOWED,
-    NO_CHANNEL,
-    UNSUPPORTED_DEVICE,
-    WIFI_MANAGER_UNAVAILABLE,
-    GENERIC
-}
-
 data class HotspotInfo(
-    val ssid: String = "",
-    val passphrase: String = "",
-    val isRunning: Boolean = false,
-    val isStarting: Boolean = false,
-    val error: HotspotError? = null
-) {
-    val errorTitle: String
-        get() = when (error) {
-            HotspotError.PERMISSION_DENIED -> "Нет разрешения"
-            HotspotError.TETHERING_DISALLOWED -> "Тетеринг запрещён"
-            HotspotError.NO_CHANNEL -> "Нет доступных каналов Wi-Fi"
-            HotspotError.UNSUPPORTED_DEVICE -> "Устройство не поддерживается"
-            HotspotError.WIFI_MANAGER_UNAVAILABLE -> "Wi-Fi недоступен"
-            HotspotError.GENERIC -> "Ошибка запуска"
-            null -> ""
-        }
-
-    val errorDescription: String
-        get() = when (error) {
-            HotspotError.PERMISSION_DENIED -> "Приложению нужно разрешение на использование Wi-Fi. Откройте настройки и включите доступ."
-            HotspotError.TETHERING_DISALLOWED -> "Тетеринг (раздача Wi-Fi) запрещён на этом устройстве. Проверьте настройки или обратитесь к администратору."
-            HotspotError.NO_CHANNEL -> "Нет свободных Wi-Fi каналов. Попробуйте выключить Wi-Fi и повторить."
-            HotspotError.UNSUPPORTED_DEVICE -> "Точка доступа не поддерживается на этой версии Android (нужен Android 8+)."
-            HotspotError.WIFI_MANAGER_UNAVAILABLE -> "Wi-Fi менеджер недоступен. Проверьте, что Wi-Fi включён в системе."
-            HotspotError.GENERIC -> "Не удалось запустить точку доступа. Попробуйте ещё раз."
-            null -> ""
-        }
-
-    val needsSettings: Boolean
-        get() = error == HotspotError.PERMISSION_DENIED || error == HotspotError.TETHERING_DISALLOWED
-}
-
-fun HotspotError?.openSettingsIntent(context: Context) {
-    val intent = when (this) {
-        HotspotError.PERMISSION_DENIED -> Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-            data = android.net.Uri.fromParts("package", context.packageName, null)
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-        }
-        HotspotError.TETHERING_DISALLOWED -> Intent(Settings.ACTION_WIRELESS_SETTINGS).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-        }
-        else -> return
-    }
-    context.startActivity(intent)
-}
+    val ssid: String? = null,
+    val passphrase: String? = null,
+    val starting: Boolean = false,
+    val error: String? = null
+)
 
 class HotspotManager(private val context: Context) {
+    private val state = MutableStateFlow(HotspotInfo())
+    val info = state.asStateFlow()
+    private var reservation: WifiManager.LocalOnlyHotspotReservation? = null
+    private var generation = 0
 
-    private val _hotspotInfo = MutableStateFlow(HotspotInfo())
-    val hotspotInfo: StateFlow<HotspotInfo> = _hotspotInfo.asStateFlow()
-
-    @Volatile
-    private var reservation: Any? = null
-
-    companion object {
-        private const val TAG = "HotspotManager"
-    }
-
-    @RequiresPermission(allOf = [
-        android.Manifest.permission.ACCESS_FINE_LOCATION,
-        android.Manifest.permission.CHANGE_WIFI_STATE
-    ])
-    fun startHotspot() {
-        val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            ?: run { Log.e(TAG, "WifiManager not available"); _hotspotInfo.value = HotspotInfo(error = HotspotError.WIFI_MANAGER_UNAVAILABLE); return }
-
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-            _hotspotInfo.value = HotspotInfo(error = HotspotError.UNSUPPORTED_DEVICE)
+    @SuppressLint("MissingPermission") // Both API-specific grants are checked below.
+    @Suppress("DEPRECATION")
+    fun start() {
+        if (state.value.starting || reservation != null) return
+        val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
+            else Manifest.permission.ACCESS_FINE_LOCATION
+        if (context.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+            fail("Для точки доступа нужно разрешение. Можно подключить телефоны к одной сети Wi-Fi.")
             return
         }
-
-        _hotspotInfo.value = HotspotInfo(isStarting = true)
-
-        try {
-            val callback = object : WifiManager.LocalOnlyHotspotCallback() {
-                override fun onStarted(res: WifiManager.LocalOnlyHotspotReservation) {
-                    reservation = res
-                    val wifiConfig = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                        null
+        val request = ++generation
+        val handler = Handler(Looper.getMainLooper())
+        state.value = HotspotInfo(starting = true)
+        val callback = object : WifiManager.LocalOnlyHotspotCallback() {
+            override fun onStarted(result: WifiManager.LocalOnlyHotspotReservation) {
+                if (request != generation) {
+                    runCatching { result.close() }
+                    return
+                }
+                val data = runCatching {
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        val config = result.softApConfiguration
+                        val ssid = if (Build.VERSION.SDK_INT >= 33) config.wifiSsid?.toString()?.removeSurrounding("\"")
+                                   else config.ssid
+                        ssid to config.passphrase
                     } else {
-                        @Suppress("DEPRECATION")
-                        res.wifiConfiguration
+                        val config = result.wifiConfiguration
+                        config?.SSID?.removeSurrounding("\"") to config?.preSharedKey?.removeSurrounding("\"")
                     }
-                    val ssid = wifiConfig?.SSID ?: "AudioSync"
-                    val passphrase = wifiConfig?.preSharedKey ?: ""
-                    _hotspotInfo.value = HotspotInfo(
-                        ssid = ssid,
-                        passphrase = passphrase,
-                        isRunning = true
-                    )
-                    Log.i(TAG, "Hotspot started: $ssid")
+                }.getOrNull()
+                if (data?.first.isNullOrBlank() || data?.second.isNullOrBlank()) {
+                    runCatching { result.close() }
+                    fail("Телефон не показал параметры сети. Включите точку в настройках или используйте общий Wi-Fi.")
+                    return
                 }
+                reservation = result
+                state.value = HotspotInfo(data?.first, data?.second)
+            }
 
-                override fun onStopped() {
+            override fun onStopped() {
+                if (generation == request) {
                     reservation = null
-                    _hotspotInfo.value = HotspotInfo()
-                    Log.i(TAG, "Hotspot stopped")
-                }
-
-                override fun onFailed(reason: Int) {
-                    reservation = null
-                    val errorType = when (reason) {
-                        2 -> HotspotError.TETHERING_DISALLOWED
-                        1 -> HotspotError.NO_CHANNEL
-                        else -> HotspotError.GENERIC
-                    }
-                    _hotspotInfo.value = HotspotInfo(error = errorType)
-                    Log.e(TAG, "Hotspot failed: reason=$reason")
+                    fail("Точка доступа выключена. Подключитесь к Wi-Fi или создайте её снова.")
                 }
             }
-            wifiManager.startLocalOnlyHotspot(callback, null)
-        } catch (e: SecurityException) {
-            _hotspotInfo.value = HotspotInfo(error = HotspotError.PERMISSION_DENIED)
-            Log.e(TAG, "No permission for hotspot", e)
-        } catch (e: Exception) {
-            _hotspotInfo.value = HotspotInfo(error = HotspotError.GENERIC)
-            Log.e(TAG, "Hotspot start error", e)
+
+            override fun onFailed(reason: Int) {
+                if (request == generation) fail(when (reason) {
+                    ERROR_NO_CHANNEL -> "Сейчас нет свободного канала. Выберите общую сеть Wi-Fi."
+                    ERROR_TETHERING_DISALLOWED -> "Настройки телефона запрещают раздачу. Используйте общую сеть Wi-Fi."
+                    ERROR_INCOMPATIBLE_MODE -> "Уже включена другая раздача. Подключите второй телефон к ней."
+                    else -> "Не получилось создать точку доступа. Попробуйте общую сеть Wi-Fi."
+                })
+            }
+        }
+        try {
+            val wifi = requireNotNull(context.applicationContext.getSystemService(WifiManager::class.java))
+            wifi.startLocalOnlyHotspot(callback, handler)
+            handler.postDelayed({
+                if (generation == request && state.value.starting)
+                    fail("Нет ответа от Wi-Fi. Попробуйте снова или создайте точку в настройках телефона.")
+            }, 15_000)
+        } catch (_: SecurityException) {
+            fail("Проверьте разрешение на Wi-Fi и включите геолокацию для точки доступа в настройках Android.")
+        } catch (_: Exception) {
+            fail("Точка доступа недоступна. Подключите телефоны к общей сети Wi-Fi.")
         }
     }
 
-    fun stopHotspot() {
-        try {
-            (reservation as? WifiManager.LocalOnlyHotspotReservation)?.close()
-        } catch (_: Exception) {}
+    private fun fail(reason: String) {
+        ++generation
+        state.value = HotspotInfo(error = reason)
+    }
+
+    fun stop() {
+        ++generation
+        runCatching { reservation?.close() }
         reservation = null
-        _hotspotInfo.value = HotspotInfo()
+        state.value = HotspotInfo()
     }
 }

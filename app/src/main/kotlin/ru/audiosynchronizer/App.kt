@@ -1,7 +1,8 @@
 package ru.audiosynchronizer
 
 import android.app.Application
-import dagger.hilt.android.HiltAndroidApp
+import ru.audiosynchronizer.sync.SyncSession
 
-@HiltAndroidApp
-class App : Application()
+class App : Application() {
+    val session by lazy { SyncSession(this) }
+}

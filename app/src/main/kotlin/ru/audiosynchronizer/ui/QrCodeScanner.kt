@@ -1,144 +1,92 @@
 package ru.audiosynchronizer.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material3.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.google.mlkit.vision.barcode.BarcodeScanning
-import com.google.mlkit.vision.common.InputImage
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
+import ru.audiosynchronizer.ui.theme.*
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
-fun QrCodeScannerScreen(
-    onScanned: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
+fun QrCodeScannerScreen(onScanned: (String) -> Unit, onDismiss: () -> Unit) {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-
-    var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
-    val isScanned = remember { AtomicBoolean(false) }
-    val scanner = remember { BarcodeScanning.getClient() }
-
-    val cameraProviderFuture = remember {
-        ProcessCameraProvider.getInstance(context).also { future ->
-            future.addListener({
-                cameraProvider = future.get()
-            }, ContextCompat.getMainExecutor(context))
+    val owner = LocalLifecycleOwner.current
+    val view = remember { PreviewView(context).also { it.implementationMode = PreviewView.ImplementationMode.COMPATIBLE } }
+    val onResult by rememberUpdatedState(onScanned)
+    var error by remember { mutableStateOf(false) }
+    BackHandler { onDismiss() }
+    DisposableEffect(owner, view) {
+        val executor = Executors.newSingleThreadExecutor()
+        val main = ContextCompat.getMainExecutor(context)
+        val closed = AtomicBoolean()
+        val done = AtomicBoolean()
+        val future = ProcessCameraProvider.getInstance(context)
+        val preview = Preview.Builder().build().apply { setSurfaceProvider(view.surfaceProvider) }
+        val analyzer = ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
+        val reader = QRCodeReader()
+        analyzer.setAnalyzer(executor) { frame ->
+            try {
+                if (!closed.get() && !done.get()) {
+                    val y = frame.planes[0]
+                    val buffer = y.buffer.duplicate()
+                    val stride = y.rowStride
+                    val raw = ByteArray(stride * frame.height)
+                    buffer.get(raw, 0, minOf(raw.size, buffer.remaining()))
+                    val source = PlanarYUVLuminanceSource(raw, stride, frame.height,
+                        0, 0, frame.width, frame.height, false)
+                    val value = reader.decode(BinaryBitmap(HybridBinarizer(source))).text
+                    if (done.compareAndSet(false, true)) main.execute { if (!closed.get()) onResult(value) }
+                }
+            } catch (_: com.google.zxing.ReaderException) {
+                // Incomplete or out-of-focus frame. Try the next image.
+            } catch (_: RuntimeException) {
+                main.execute { if (!closed.get()) error = true }
+            } finally {
+                reader.reset()
+                frame.close()
+            }
         }
-    }
-
-    DisposableEffect(Unit) {
+        var provider: ProcessCameraProvider? = null
+        future.addListener({
+            if (!closed.get()) runCatching {
+                val p = future.get()
+                provider = p
+                val camera = if (p.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) CameraSelector.DEFAULT_BACK_CAMERA
+                    else CameraSelector.DEFAULT_FRONT_CAMERA
+                p.bindToLifecycle(owner, camera, preview, analyzer)
+            }.onFailure { error = true }
+        }, main)
         onDispose {
-            try { cameraProvider?.unbindAll() } catch (_: Exception) {}
-            scanner.close()
+            closed.set(true)
+            analyzer.clearAnalyzer()
+            provider?.unbind(preview, analyzer)
+            executor.shutdown()
         }
     }
-
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                "Сканирование QR-кода",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold
-            )
-            IconButton(onClick = onDismiss) {
-                Icon(Icons.Filled.Close, contentDescription = "Закрыть")
-            }
-        }
-
-        Text(
-            "Наведите камеру на QR-код лидера",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(bottom = 16.dp)
-        )
-
-        var isBound by remember { mutableStateOf(false) }
-
-        AndroidView(
-            factory = { ctx ->
-                PreviewView(ctx).apply {
-                    layoutParams = android.view.ViewGroup.LayoutParams(
-                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                        android.view.ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                    scaleType = PreviewView.ScaleType.FILL_CENTER
-                }
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
-            update = { previewView ->
-                val provider = cameraProvider ?: return@AndroidView
-                if (isBound) return@AndroidView
-
-                try { provider.unbindAll() } catch (_: Exception) {}
-
-                val preview = Preview.Builder().build().also {
-                    it.setSurfaceProvider(previewView.surfaceProvider)
-                }
-
-                val analyzer = ImageAnalysis.Builder()
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .build()
-
-                analyzer.setAnalyzer(ContextCompat.getMainExecutor(previewView.context)) { imageProxy ->
-                    val mediaImage = imageProxy.image
-                    if (mediaImage != null && !isScanned.get()) {
-                        val inputImage = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-                        scanner.process(inputImage)
-                            .addOnSuccessListener { barcodes ->
-                                val value = barcodes.firstOrNull()?.rawValue
-                                if (value != null && value.startsWith("audiosync://") && isScanned.compareAndSet(false, true)) {
-                                    onScanned(value)
-                                }
-                            }
-                            .addOnCompleteListener { imageProxy.close() }
-                    } else {
-                        imageProxy.close()
-                    }
-                }
-
-                try {
-                    provider.bindToLifecycle(
-                        lifecycleOwner,
-                        CameraSelector.DEFAULT_BACK_CAMERA,
-                        preview,
-                        analyzer
-                    )
-                    isBound = true
-                } catch (_: Exception) {}
-            }
-        )
-
-        LinearProgressIndicator(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp)
-        )
+    Page {
+        TopBar("Сканирование", onDismiss)
+        Heading("Наведите на QR-код", "Он находится на экране «Создать пару». Подключитесь к той же сети Wi-Fi.")
+        if (error) Notice("Камера недоступна. Введите адрес с первого телефона.")
+        else AndroidView(factory = { view }, modifier = Modifier.fillMaxWidth().aspectRatio(1f)
+            .clip(RoundedCornerShape(26.dp)).background(Panel))
+        Action("Ввести адрес вручную",filled=false,click=onDismiss)
     }
 }

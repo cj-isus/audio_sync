@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0c161a">
+  <title>Аудиосинхронизатор — один трек на двух телефонах</title>
+  <meta name="description" content="Синхронно воспроизводите музыку на двух Android-телефонах по Wi-Fi. Выберите стереоканалы и настройте задержку. Бесплатно, без учётной записи.">
+  <link rel="canonical" href="https://cj-isus.github.io/audio_sync/">
+  <link rel="icon" href="media/wave.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <meta property="og:title" content="Аудиосинхронизатор">
+  <meta property="og:description" content="Один трек на двух телефонах. По Wi-Fi, без аккаунта и интернета.">
+  <meta property="og:image" content="https://cj-isus.github.io/audio_sync/media/home.webp">
+</head>
+<body>
+  <a class="skip" href="#main">К содержанию</a>
+  <header class="frame bar">
+    <a class="brand" href="./"><img width="42" height="42" src="media/wave.svg" alt="">Аудиосинхронизатор</a>
+    <nav aria-label="Меню">
+      <a href="#start">Как подключить</a>
+      <a href="#help">Вопросы</a>
+      <a href="https://github.com/cj-isus/audio_sync">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="frame hero" aria-labelledby="headline">
+      <div class="intro">
+        <p class="label"><span class="beacon"></span>Android 8.0 и новее</p>
+        <h1 id="headline">Один трек.<br><span>Два телефона.</span></h1>
+        <p class="lead">Запустите запись на двух телефонах по&nbsp;Wi-Fi. Слушайте вместе или поставьте один динамик слева, другой справа и разделите стереоканалы.</p>
+        <div class="links">
+          <a class="primary" href="https://github.com/cj-isus/audio_sync/releases/download/v3.0.0/AudioSynchronizer-3.0.0-rustore.apk"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg> Скачать APK</a>
+          <a class="aux" href="https://github.com/cj-isus/audio_sync/releases/tag/v3.0.0">О версии 3.0.0 <span aria-hidden="true">↗</span></a>
+        </div>
+        <p class="small">Бесплатно. Без рекламы и регистрации.</p>
+      </div>
+      <div class="devices">
+        <img class="device front" width="1080" height="1920" fetchpriority="high" src="media/player.webp" alt="На первом телефоне открыты общая шкала времени, кнопки воспроизведения и перемотки">
+        <img class="device back" width="1080" height="1920" src="media/listener.webp" alt="Второй телефон воспроизводит тот же трек и может поставить его на паузу">
+      </div>
+    </section>
+    <section class="frame section" id="start" aria-labelledby="steps">
+      <p class="label">Быстрый старт</p>
+      <h2 id="steps">Как соединить телефоны</h2>
+      <ol class="steps">
+        <li><div><h3>Откройте пару</h3><p>Установите приложение на оба телефона и подключите их к одной сети Wi-Fi. На телефоне с записью нажмите «Создать пару».</p></div>
+          <img width="1080" height="1920" loading="lazy" src="media/home.webp" alt="Главный экран с выбором роли и проверкой звука"></li>
+        <li><div><h3>Сверьте код</h3><p>На втором нажмите «Подключиться». Выберите пару в списке, считайте QR-код или введите адрес. Подтвердите совпадение цифр на обоих экранах.</p></div>
+          <img width="1080" height="1920" loading="lazy" src="media/verify.webp" alt="Подключение с шестизначным кодом, который нужно сравнить на устройствах"></li>
+        <li><div><h3>Нажмите «Играть»</h3><p>На первом телефоне выберите файл или «Проверку ритма». Дождитесь готовности обоих динамиков и запустите звук. Пауза работает на любом телефоне.</p></div>
+          <img width="1080" height="1920" loading="lazy" src="media/choose.webp" alt="На первом телефоне доступны выбор файла и встроенные импульсы"></li>
+      </ol>
+    </section>
+    <section class="frame section stereo" aria-labelledby="tuning">
+      <div>
+        <p class="label">Настройка звука</p>
+        <h2 id="tuning">Слева и справа</h2>
+        <p class="lead">Поставьте телефоны на одинаковом расстоянии от слушателя. В разделе «Настроить звук» выберите левый канал на первом и правый на втором.</p>
+        <p>Если слышно эхо, включите «Проверку ритма». На телефоне, который звучит раньше, увеличьте сдвиг. Шаг настройки — одна миллисекунда.</p>
+      </div>
+      <img width="1080" height="1920" loading="lazy" src="media/tune.webp" alt="Управление каналами и сдвигом звука на текущем телефоне">
+    </section>
+    <section class="frame section questions" id="help" aria-labelledby="faq">
+      <h2 id="faq">Частые вопросы</h2>
+      <div>
+        <details><summary>Нужен ли интернет?</summary><p>Для локальных файлов достаточно общей сети Wi-Fi. Если роутера нет, включите точку доступа на одном телефоне. Подключите к ней второй в настройках Wi-Fi и оставьте соединение активным, даже если Android сообщит об отсутствии интернета.</p></details>
+        <details><summary>Что делать, если пара не находится?</summary><p>Проверьте, что оба телефона в одной сети и открыта одна версия приложения. Используйте адрес с первого экрана или QR-код. Если гостевая сеть запрещает устройствам связываться друг с другом, попробуйте точку доступа.</p></details>
+        <details><summary>Какие записи подойдут?</summary><p>Локальные записи в моно и стерео, например WAV, MP3, M4A и FLAC. Набор декодеров зависит от Android. Лимит исходного файла и подготовленного звука — по 384 МиБ. Стереозапись с частотой 48 кГц может длиться около 35 минут. Онлайн-трансляции и файлы с защитой от копирования не поддерживаются.</p></details>
+        <details><summary>Что происходит при обрыве связи?</summary><p>Оба плеера приостанавливаются и пытаются восстановить пару. Дождитесь подключения и нажмите «Играть» на первом телефоне. Уже проверенная запись используется повторно, пока открыта та же пара.</p></details>
+        <details><summary>Где хранится аудио?</summary><p>Оба устройства хранят звук во временных файлах. Копии удаляются при замене записи или выходе из сеанса. Разработчик не получает выбранный трек. <a href="privacy/">Подробнее об обработке данных</a>.</p></details>
+        <details><summary>Можно попробовать на одном телефоне?</summary><p>Да. Выберите «Проверить звук» и нажмите «Играть». Услышите короткий импульс раз в секунду. Кнопка «Другой трек» откроет ваш локальный файл.</p></details>
+      </div>
+    </section>
+  </main>
+  <footer class="frame bar">
+    <a class="brand" href="./"><img width="42" height="42" src="media/wave.svg" alt="">Аудиосинхронизатор</a>
+    <nav aria-label="Сведения о приложении">
+      <a href="privacy/">Конфиденциальность</a>
+      <a href="mailto:kopilotise@gmail.com">Поддержка</a>
+      <a href="https://github.com/cj-isus/audio_sync/issues">Сообщить об ошибке</a>
+    </nav>
+  </footer>
+</body>
+</html>

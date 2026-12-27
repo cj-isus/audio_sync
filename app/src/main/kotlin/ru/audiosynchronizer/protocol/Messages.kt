@@ -1,109 +1,108 @@
 package ru.audiosynchronizer.protocol
 
-import kotlinx.serialization.Serializable
+import java.io.IOException
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.URI
+import java.security.MessageDigest
 
-@Serializable
-data class HelloMessage(
-    val deviceName: String,
-    val outputLatencyMs: Double = 0.0,
-    val supportedCodecs: List<String> = listOf("pcm"),
-    val protocolVersion: Int = 1
-)
+const val PORT = 1705
+const val CHUNK_BYTES = 64 * 1024
+const val MAX_TRACK_BYTES = 384L * 1024 * 1024
+const val SECOND = 1_000_000_000L
+const val MS = 1_000_000L
 
-@Serializable
-data class TimelineAnchorMessage(
-    val mediaTimeUs: Long,
-    val deviceTimeNs: Long,
-    val sampleRate: Int,
-    val playbackState: Int
-) {
+class ProtocolError(message: String = "Неверные данные пары. Обновите приложение на обоих телефонах.") : IOException(message)
+
+fun checkWire(valid: Boolean, error: String? = null) {
+    if (!valid) throw error?.let { ProtocolError(it) } ?: ProtocolError()
+}
+
+private val forbidden = Regex("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]")
+fun displayTitle(name: String): String {
+    val title = name.replace(forbidden, "").trim().take(100)
+    return title.dropLastWhile { it.isHighSurrogate() }.trimEnd().ifBlank { "Аудиофайл" }
+}
+fun ByteArray.hex(): String = joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+fun ByteArray.sha256(): String = MessageDigest.getInstance("SHA-256").digest(this).hex()
+private val sha = Regex("[a-f0-9]{64}")
+
+/** Only Share targets from a private Wi-Fi/Hotspot network. Never resolve a name from a QR. */
+data class Endpoint(val host: String, val pin: String? = null) {
+    init { require(validHost(host) && (pin == null || sha.matches(pin))) }
+
+    fun invitation(): String = "audiosync://$host:$PORT/" + requireNotNull(pin)
+    fun address(): InetAddress = InetAddress.getByAddress(host.split('.').map { it.toInt().toByte() }.toByteArray())
+
     companion object {
-        const val STATE_STOPPED = 0
-        const val STATE_PLAYING = 1
-        const val STATE_PAUSED = 2
-        const val STATE_SEEKING = 3
+        fun validHost(ip: String): Boolean {
+            val parts = ip.split('.')
+            if (parts.size != 4 || parts.any { it.length !in 1..3 || it.any { c -> c !in '0'..'9' } ||
+                        it.toInt() > 255 || (it.length > 1 && it.first() == '0') }) return false
+            val address = InetAddress.getByAddress(parts.map { it.toInt().toByte() }.toByteArray())
+            return local(address) && parts.last() != "255"
+        }
+
+        fun local(address: InetAddress): Boolean = address is Inet4Address &&
+            (address.isSiteLocalAddress || address.isLinkLocalAddress)
+
+        fun parse(source: String): Endpoint? = runCatching {
+            val input = source.trim()
+            if (validHost(input)) return Endpoint(input)
+            val uri = URI(input)
+            require(uri.scheme == "audiosync" && uri.port == PORT && uri.rawUserInfo == null &&
+                uri.rawQuery == null && uri.rawFragment == null)
+            val result = Endpoint(uri.host, uri.rawPath.removePrefix("/"))
+            require(result.invitation() == input)
+            result
+        }.getOrNull()
     }
 }
 
-@Serializable
-data class ClockSyncMessage(
-    val t1: Long,
-    val t2: Long = 0L,
-    val t3: Long = 0L
-)
-
-@Serializable
-data class ControlMessage(
-    val action: Int,
-    val seekPositionUs: Long = 0L,
-    val volume: Float = 1.0f
+/** Signed 16-bit, little-endian PCM. Both devices consume exactly the same samples. */
+data class Track(
+    val title: String, val rate: Int, val channels: Int, val bytes: Long, val hash: String
 ) {
-    companion object {
-        const val ACTION_PLAY = 0
-        const val ACTION_PAUSE = 1
-        const val ACTION_STOP = 2
-        const val ACTION_SEEK = 3
-        const val ACTION_SET_VOLUME = 4
+    init {
+        checkWire(rate in 8000..192000 && channels in 1..2)
+        checkWire(bytes in 2..MAX_TRACK_BYTES && bytes % (2 * channels) == 0L)
+        checkWire(sha.matches(hash) && displayTitle(title) == title)
+    }
+    val frames: Long get() = bytes / (2 * channels)
+    val durationNs: Long get() = frames * SECOND / rate
+}
+
+enum class Output { BOTH, LEFT, RIGHT }
+
+/** All wall clock independent times are monotonic nanoseconds on the host. */
+data class Timeline(val revision: Long = 0, val atNs: Long = 0, val fromNs: Long = 0, val playing: Boolean = false) {
+    init { checkWire(revision >= 0 && atNs >= 0 && fromNs >= 0) }
+    fun position(nowHostNs: Long, durationNs: Long): Long {
+        val delta = if (playing && nowHostNs > atNs) nowHostNs - atNs else 0
+        return fromNs.coerceAtMost(durationNs) + delta.coerceAtMost((durationNs - fromNs).coerceAtLeast(0))
     }
 }
 
-@Serializable
-data class FileTransferMeta(
-    val name: String,
-    val size: Long,
-    val sha256: String,
-    val sampleRate: Int,
-    val channels: Int,
-    val durationMs: Long
-)
-
-@Serializable
-data class HeartbeatMessage(
-    val timestampNs: Long,
-    val actualPlayoutTimeNs: Long = 0L,
-    val scheduledPlayoutTimeNs: Long = 0L
-)
-
-@Serializable
-data class WireChunk(
-    val timestampUs: Long,
-    val codec: String = "pcm",
-    val payload: ByteArray = ByteArray(0),
-    val sequenceNumber: Long = 0L
-) {
-    companion object {
-        const val CODEC_PCM = "pcm"
-        const val CODEC_OPUS = "opus"
-        const val OPUS_FRAME_SIZE_SAMPLES = 240
-        const val OPUS_SAMPLE_RATE = 48000
-        const val OPUS_CHANNELS = 2
-        const val OPUS_BITRATE = 128000
-    }
-
-    override fun equals(other: Any?): Boolean = this === other
-    override fun hashCode(): Int = System.identityHashCode(this)
+sealed interface Message {
+    data class Hello(val name: String) : Message
+    data object Confirm : Message
+    data object Leave : Message
+    data object Heartbeat : Message
+    data class Ping(val t1: Long) : Message
+    data class Pong(val t1: Long, val t2: Long, val t3: Long) : Message
+    data class Quality(val rttNs: Long, val samples: Int, val jitterNs: Long) : Message
+    data class Offer(val track: Track) : Message
+    data object Accept : Message
+    data class Data(val bytes: ByteArray) : Message
+    data object End : Message
+    data class Ready(val hash: String) : Message
+    data object Clear : Message
+    data class Prime(val revision: Long) : Message
+    data class Primed(val revision: Long) : Message
+    data class Anchor(val timeline: Timeline) : Message
+    data class Ack(val revision: Long) : Message
+    data object Pause : Message
+    data class Problem(val reason: Fault) : Message
 }
 
-@Serializable
-sealed class Message {
-    @Serializable
-    data class Hello(val data: HelloMessage) : Message()
-
-    @Serializable
-    data class TimelineAnchor(val data: TimelineAnchorMessage) : Message()
-
-    @Serializable
-    data class ClockSync(val data: ClockSyncMessage) : Message()
-
-    @Serializable
-    data class Control(val data: ControlMessage) : Message()
-
-    @Serializable
-    data class FileMeta(val data: FileTransferMeta) : Message()
-
-    @Serializable
-    data class Heartbeat(val data: HeartbeatMessage) : Message()
-
-    @Serializable
-    data class WireChunkMsg(val data: WireChunk) : Message()
-}
+enum class Fault { SPACE, OUTPUT, CORRUPT, CANCELLED, FOCUS }

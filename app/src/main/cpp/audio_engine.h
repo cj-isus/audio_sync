@@ -1,57 +1,46 @@
 #pragma once
 
+#include "drift_corrector.h"
 #include <oboe/Oboe.h>
 #include <atomic>
-#include <cstdint>
 #include <memory>
 
-class RingBuffer;
-class DriftCorrector;
-
-class AudioEngine : public oboe::AudioStreamDataCallback,
-                    public oboe::AudioStreamErrorCallback {
+// A callback is owned by both the stream and the controller. An asynchronous route change
+// cannot access a deleted engine or an unmapped track.
+class Playback final : public oboe::AudioStreamDataCallback, public oboe::AudioStreamErrorCallback {
 public:
-    AudioEngine();
-    ~AudioEngine() override;
+    Playback(void *address, size_t bytes, int rate, int channels);
+    ~Playback() override;
 
-    bool start();
-    void stop();
-
-    int32_t writePcmData(const float *data, int32_t numSamples);
-    double getLatencyMs();
-    bool isPlaying() const;
-
-    void enableSine(bool enable);
-    bool isSineEnabled() const;
-    int32_t availableWrite() const;
-    int32_t availableRead() const;
-    void clearBuffer();
-
-    void setClockOffset(int64_t offsetNs);
-    void setDriftRate(double ppm);
-    void setAnchor(int64_t mediaTimeUs, int64_t deviceTimeNs);
-    void disableDriftCorrection();
-    int64_t getAgeNs() const;
-
-    oboe::DataCallbackResult onAudioReady(
-            oboe::AudioStream *oboeStream,
-            void *audioData,
-            int32_t numFrames) override;
-
-    void onErrorAfterClose(oboe::AudioStream *oboeStream, oboe::Result error) override;
-
+    oboe::DataCallbackResult onAudioReady(oboe::AudioStream *, void *, int32_t) override;
+    void onErrorBeforeClose(oboe::AudioStream *, oboe::Result) override { failed.store(true); }
+    void schedule(Schedule plan);
+    void sampleClock(oboe::AudioStream &stream);
+    std::atomic<bool> failed{false};
+    std::atomic<int64_t> positionNs{0};
+    std::atomic<int64_t> latencyNs{-1};
+    std::atomic<int64_t> callbacks{0};
+    std::atomic<int64_t> signalFrames{0};
 private:
-    void setThreadAffinity();
-    int32_t applySoftCorrection(float *output, int32_t numFrames,
-                                 int32_t correction, int32_t samplesPerFrame);
+    void *const address_;
+    const size_t bytes_;
+    DriftCorrector renderer_;
+    std::atomic<unsigned> sequence_{0};
+    std::atomic<int64_t> revision_{0}, start_{0}, position_{0};
+    std::atomic<int32_t> channel_{0};
+    std::atomic<int64_t> hardwareOrigin_{0};
+    int64_t localFrames_ = 0;
+    int64_t fallbackOrigin_ = 0;
+    Schedule current_;
+};
 
-    std::unique_ptr<RingBuffer> mRingBuffer;
-    std::unique_ptr<DriftCorrector> mDriftCorrector;
-    std::shared_ptr<oboe::AudioStream> mStream;
-    std::atomic<bool> mIsPlaying{false};
-    std::atomic<bool> mSineEnabled{false};
-    std::atomic<int32_t> mSampleRate{48000};
-    std::atomic<int32_t> mFramesPerBurst{0};
-    float mSinePhase = 0.0f;
-    bool mThreadAffinitySet = false;
+class AudioEngine {
+public:
+    bool open(int fd, int64_t length, int rate, int channels);
+    int32_t checkBuffer();
+    ~AudioEngine();
+    std::shared_ptr<Playback> playback;
+    std::shared_ptr<oboe::AudioStream> stream;
+private:
+    int32_t xruns_ = 0;
 };

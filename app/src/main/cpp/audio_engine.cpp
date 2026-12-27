@@ -1,262 +1,138 @@
 #include "audio_engine.h"
-#include "ring_buffer.h"
-#include "drift_corrector.h"
-
-#include <oboe/Oboe.h>
-#include <android/log.h>
-#include <sched.h>
-#include <unistd.h>
-#include <cstring>
-#include <cmath>
 #include <chrono>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
 
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "AudioEngine", __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "AudioEngine", __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "AudioEngine", __VA_ARGS__)
+namespace {
+int64_t nowNs() {
+    timespec stamp{};
+    clock_gettime(CLOCK_MONOTONIC, &stamp);
+    return stamp.tv_sec * 1000000000LL + stamp.tv_nsec;
+}
+int64_t nanos(int64_t frames, int rate) {
+    return static_cast<int64_t>(static_cast<double>(frames) * 1e9 / rate);
+}
+}
 
-static constexpr int32_t kSampleRate = 48000;
-static constexpr int32_t kChannelCount = 2;
-static constexpr int32_t kRingBufferFrames = 16384;
-static constexpr float kSineAmplitude = 0.3f;
-static constexpr int32_t kMaxRestartAttempts = 3;
-static constexpr int32_t kRestartDelayMs = 20;
+Playback::Playback(void *address, size_t bytes, int rate, int channels)
+    : address_(address), bytes_(bytes),
+      renderer_(static_cast<const int16_t *>(address), bytes / (2 * channels), rate, channels) {}
 
-AudioEngine::AudioEngine()
-    : mRingBuffer(std::make_unique<RingBuffer>(kRingBufferFrames, kChannelCount))
-    , mDriftCorrector(std::make_unique<DriftCorrector>()) {}
+Playback::~Playback() { munmap(address_, bytes_); }
 
-AudioEngine::~AudioEngine() { stop(); }
+// Single writer. A reader that arrives mid-update uses the previous complete schedule
+// for one block. It never waits on the UI or locks an audio callback.
+void Playback::schedule(Schedule p) {
+    sequence_.fetch_add(1);
+    revision_.store(p.revision);
+    start_.store(p.startNs);
+    position_.store(p.positionNs);
+    channel_.store(p.channel);
+    sequence_.fetch_add(1);
+}
 
-bool AudioEngine::start() {
-    if (mStream && mIsPlaying.load(std::memory_order_acquire)) return true;
-
-    oboe::AudioStreamBuilder builder;
-    builder.setSharingMode(oboe::SharingMode::Exclusive)
-            ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
-            ->setFormat(oboe::AudioFormat::Float)
-            ->setSampleRate(kSampleRate)
-            ->setChannelCount(kChannelCount)
-            ->setDataCallback(this)
-            ->setErrorCallback(this)
-            ->setDirection(oboe::Direction::Output);
-
-    oboe::Result result = builder.openStream(mStream);
-    if (result != oboe::Result::OK) {
-        LOGE("Failed to open stream: %s", oboe::convertToText(result));
-        return false;
+// Oboe recommends reading hardware timestamps outside the real-time callback.
+void Playback::sampleClock(oboe::AudioStream &stream) {
+    const auto state = stream.getState();
+    if (state == oboe::StreamState::Disconnected || state == oboe::StreamState::Closed) {
+        failed.store(true);
+        return;
     }
+    const auto stamp = stream.getTimestamp(CLOCK_MONOTONIC);
+    if (!stamp) return;
+    const auto point = stamp.value();
+    const int hz = stream.getSampleRate();
+    const int64_t origin = point.timestamp - nanos(point.position, hz);
+    const int64_t latency = origin + nanos(stream.getFramesWritten(), hz) - nowNs();
+    if (point.position < 0 || latency < -5000000 || latency > 1500000000) return;
+    latencyNs.store(std::max<int64_t>(latency, 0));
+    const auto previous = hardwareOrigin_.load();
+    hardwareOrigin_.store(previous == 0 || std::abs(origin - previous) > 20000000
+        ? origin : previous + (origin - previous) / 5);
+}
 
-    LOGI("Stream opened: rate=%d, channels=%d, format=%s, api=%s, burst=%d",
-         mStream->getSampleRate(),
-         mStream->getChannelCount(),
-         oboe::convertToText(mStream->getFormat()),
-         oboe::convertToText(mStream->getAudioApi()),
-         mStream->getFramesPerBurst());
-
-    mSampleRate.store(mStream->getSampleRate(), std::memory_order_release);
-    mFramesPerBurst.store(mStream->getFramesPerBurst(), std::memory_order_release);
-
-    result = mStream->requestStart();
-    if (result != oboe::Result::OK) {
-        LOGE("Failed to start stream: %s", oboe::convertToText(result));
-        mStream->close();
-        mStream.reset();
-        return false;
+oboe::DataCallbackResult Playback::onAudioReady(oboe::AudioStream *stream, void *data, int32_t frames) {
+    const auto seq = sequence_.load();
+    if ((seq & 1u) == 0) {
+        Schedule p{revision_.load(), start_.load(), position_.load(), channel_.load()};
+        if (sequence_.load() == seq) current_ = p;
     }
-
-    mIsPlaying.store(true, std::memory_order_release);
-    mThreadAffinitySet = false;
-    LOGI("Audio engine started");
-    return true;
-}
-
-void AudioEngine::stop() {
-    if (mStream) {
-        mStream->requestStop();
-        mStream->close();
-        mStream.reset();
-    }
-    mIsPlaying.store(false, std::memory_order_release);
-    mSinePhase = 0.0f;
-    mRingBuffer->clear();
-    mDriftCorrector->disable();
-    LOGI("Audio engine stopped");
-}
-
-int32_t AudioEngine::writePcmData(const float *data, int32_t numSamples) {
-    int32_t aligned = (numSamples / kChannelCount) * kChannelCount;
-    if (aligned <= 0) return 0;
-    return mRingBuffer->write(data, aligned / kChannelCount);
-}
-
-double AudioEngine::getLatencyMs() {
-    if (!mStream) return -1.0;
-    auto result = mStream->calculateLatencyMillis();
-    if (result) return result.value();
-    LOGW("Latency calculation failed: %s", oboe::convertToText(result.error()));
-    return -1.0;
-}
-
-bool AudioEngine::isPlaying() const { return mIsPlaying.load(std::memory_order_acquire); }
-
-void AudioEngine::enableSine(bool enable) {
-    mSineEnabled.store(enable, std::memory_order_release);
-}
-
-bool AudioEngine::isSineEnabled() const {
-    return mSineEnabled.load(std::memory_order_acquire);
-}
-
-int32_t AudioEngine::availableWrite() const { return mRingBuffer->availableWrite(); }
-int32_t AudioEngine::availableRead() const { return mRingBuffer->availableRead(); }
-void AudioEngine::clearBuffer() { mRingBuffer->clear(); }
-
-void AudioEngine::setClockOffset(int64_t offsetNs) {
-    mDriftCorrector->setClockOffset(offsetNs);
-}
-
-void AudioEngine::setDriftRate(double ppm) {
-    mDriftCorrector->setDriftRate(ppm);
-}
-
-void AudioEngine::setAnchor(int64_t mediaTimeUs, int64_t deviceTimeNs) {
-    mDriftCorrector->setAnchor(mediaTimeUs, deviceTimeNs);
-}
-
-void AudioEngine::disableDriftCorrection() {
-    mDriftCorrector->disable();
-}
-
-int64_t AudioEngine::getAgeNs() const {
-    return mDriftCorrector->getAgeNs();
-}
-
-oboe::DataCallbackResult AudioEngine::onAudioReady(
-        oboe::AudioStream *oboeStream,
-        void *audioData,
-        int32_t numFrames) {
-
-    if (!mThreadAffinitySet) {
-        setThreadAffinity();
-        mThreadAffinitySet = true;
-    }
-
-    auto now = std::chrono::steady_clock::now();
-    int64_t localNowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        now.time_since_epoch()).count();
-    mDriftCorrector->computeAge(localNowNs);
-
-    auto *output = static_cast<float *>(audioData);
-    int32_t samplesPerFrame = oboeStream->getChannelCount();
-    int32_t rate = mSampleRate.load(std::memory_order_acquire);
-
-    int32_t framesCorrection = mDriftCorrector->computeFramesCorrection(numFrames, rate);
-
-    int32_t clampedCorrection = framesCorrection;
-    if (clampedCorrection > numFrames / 4) clampedCorrection = numFrames / 4;
-    if (clampedCorrection < -(numFrames / 4)) clampedCorrection = -(numFrames / 4);
-
-    int32_t framesRead;
-    if (clampedCorrection > 0) {
-        framesRead = applySoftCorrection(output, numFrames, clampedCorrection, samplesPerFrame);
-    } else if (clampedCorrection < 0) {
-        int32_t readFrames = numFrames + clampedCorrection;
-        if (readFrames <= 0) readFrames = 1;
-        framesRead = mRingBuffer->read(output, readFrames);
-        if (framesRead < numFrames) {
-            int32_t startSample = framesRead * samplesPerFrame;
-            int32_t totalSamples = numFrames * samplesPerFrame;
-            if (startSample < totalSamples) {
-                std::memset(&output[startSample], 0,
-                            (totalSamples - startSample) * sizeof(float));
-            }
-        }
-    } else {
-        framesRead = mRingBuffer->read(output, numFrames);
-        if (framesRead < numFrames) {
-            int32_t startSample = framesRead * samplesPerFrame;
-            int32_t totalSamples = numFrames * samplesPerFrame;
-            if (startSample < totalSamples) {
-                std::memset(&output[startSample], 0,
-                            (totalSamples - startSample) * sizeof(float));
-            }
-        }
-    }
-
-    if (mSineEnabled.load(std::memory_order_acquire)) {
-        float phaseIncrement = 440.0f * 2.0f * static_cast<float>(M_PI) / static_cast<float>(rate);
-        for (int32_t i = 0; i < numFrames; i++) {
-            float sample = kSineAmplitude * sinf(mSinePhase);
-            for (int32_t ch = 0; ch < samplesPerFrame; ch++) {
-                output[i * samplesPerFrame + ch] += sample;
-            }
-            mSinePhase += phaseIncrement;
-            if (mSinePhase >= 2.0f * static_cast<float>(M_PI)) mSinePhase -= 2.0f * static_cast<float>(M_PI);
-        }
-    }
-
+    const int rate = stream->getSampleRate();
+    const int64_t now = nowNs();
+    const int64_t elapsed = nanos(localFrames_, rate);
+    const int64_t estimate = now + nanos(std::max(frames, stream->getFramesPerBurst() * 2), rate) - elapsed;
+    if (fallbackOrigin_ == 0 || std::abs(estimate - fallbackOrigin_) > 30000000)
+        fallbackOrigin_ = estimate;
+    else fallbackOrigin_ += (estimate - fallbackOrigin_) / 40;
+    const int64_t hw = hardwareOrigin_.load();
+    const int64_t at = hw != 0 && hw + elapsed >= now - 10000000 && hw + elapsed < now + 1500000000
+        ? hw + elapsed : fallbackOrigin_ + elapsed;
+    auto *output = static_cast<float *>(data);
+    renderer_.render(output, frames, rate, at, current_);
+    localFrames_ += frames;
+    positionNs.store(renderer_.cursorNs());
+    callbacks.fetch_add(1);
+    int64_t signal = 0;
+    for (int32_t i = 0; i < frames; ++i)
+        if (std::abs(output[2*i]) + std::abs(output[2*i+1]) > 0.00005f) ++signal;
+    signalFrames.fetch_add(signal);
     return oboe::DataCallbackResult::Continue;
 }
 
-int32_t AudioEngine::applySoftCorrection(float *output, int32_t numFrames,
-                                          int32_t correction, int32_t samplesPerFrame) {
-    int32_t totalReadFrames = numFrames + correction;
-    if (totalReadFrames > numFrames * 2) totalReadFrames = numFrames * 2;
-
-    auto *tempBuf = static_cast<float *>(alloca(totalReadFrames * samplesPerFrame * sizeof(float)));
-    int32_t framesRead = mRingBuffer->read(tempBuf, totalReadFrames);
-
-    if (framesRead <= numFrames) {
-        std::memcpy(output, tempBuf, framesRead * samplesPerFrame * sizeof(float));
-        if (framesRead < numFrames) {
-            std::memset(output + framesRead * samplesPerFrame, 0,
-                        (numFrames - framesRead) * samplesPerFrame * sizeof(float));
-        }
-        return framesRead;
+bool AudioEngine::open(int fd, int64_t length, int rate, int channels) {
+    struct stat status{};
+    if (fd < 0 || length < 2 || length > 384LL * 1024 * 1024 ||
+        channels < 1 || channels > 2 || rate < 8000 || rate > 192000 ||
+        length % (channels * 2) != 0 || fstat(fd, &status) != 0 ||
+        !S_ISREG(status.st_mode) || status.st_size != length) return false;
+    auto *address = mmap(nullptr, static_cast<size_t>(length), PROT_READ, MAP_PRIVATE, fd, 0);
+    if (address == MAP_FAILED) return false;
+    madvise(address, static_cast<size_t>(length), MADV_SEQUENTIAL);
+    madvise(address, static_cast<size_t>(std::min<int64_t>(length, 1024 * 1024)), MADV_WILLNEED);
+    playback = std::make_shared<Playback>(address, static_cast<size_t>(length), rate, channels);
+    oboe::AudioStreamBuilder builder;
+    builder.setDirection(oboe::Direction::Output)
+        ->setSharingMode(oboe::SharingMode::Shared)
+        ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+        ->setUsage(oboe::Usage::Media)
+        ->setContentType(oboe::ContentType::Music)
+        ->setFormat(oboe::AudioFormat::Float)
+        ->setFormatConversionAllowed(true)
+        ->setChannelCount(2)
+        ->setDataCallback(playback)
+        ->setErrorCallback(playback);
+    if (builder.openStream(stream) != oboe::Result::OK) {
+        builder.setPerformanceMode(oboe::PerformanceMode::None);
+        if (builder.openStream(stream) != oboe::Result::OK) return false;
     }
-
-    float ratio = static_cast<float>(numFrames) / static_cast<float>(framesRead);
-    for (int32_t outFrame = 0; outFrame < numFrames; outFrame++) {
-        float srcFrame = outFrame / ratio;
-        int32_t srcIdx = static_cast<int32_t>(srcFrame);
-        float frac = srcFrame - static_cast<float>(srcIdx);
-        if (srcIdx >= framesRead - 1) {
-            srcIdx = framesRead - 1;
-            frac = 0.0f;
-        }
-        for (int32_t ch = 0; ch < samplesPerFrame; ch++) {
-            float s0 = tempBuf[srcIdx * samplesPerFrame + ch];
-            float s1 = tempBuf[(srcIdx + 1) * samplesPerFrame + ch];
-            output[outFrame * samplesPerFrame + ch] = s0 * (1.0f - frac) + s1 * frac;
-        }
-    }
-    return numFrames;
+    if (stream->getChannelCount() != 2 || stream->getSampleRate() <= 0 ||
+        stream->getFormat() != oboe::AudioFormat::Float) return false;
+    stream->setBufferSizeInFrames(stream->getFramesPerBurst() * 3);
+    return stream->requestStart() == oboe::Result::OK;
 }
 
-void AudioEngine::onErrorAfterClose(oboe::AudioStream *oboeStream, oboe::Result error) {
-    LOGE("Error after close: %s", oboe::convertToText(error));
-    if (error == oboe::Result::ErrorDisconnected) {
-        LOGI("Attempting restart after disconnect");
-        mIsPlaying.store(false, std::memory_order_release);
-        int32_t attempt = 0;
-        while (attempt < kMaxRestartAttempts) {
-            usleep(kRestartDelayMs * 1000);
-            if (start()) {
-                LOGI("Restart succeeded on attempt %d", attempt + 1);
-                return;
-            }
-            attempt++;
+// Called only by the IO diagnostics poll, never by the render callback. Some audio
+// routes fix their own buffer size. Only grow a tunable buffer after a real underrun.
+int32_t AudioEngine::checkBuffer() {
+    if (playback->failed.load()) return -1;
+    const auto count = stream->getXRunCount();
+    if (!count) return -1;
+    if (count.value() > xruns_) {
+        const auto burst = stream->getFramesPerBurst();
+        const auto size = stream->getBufferSizeInFrames();
+        const auto limit = std::min(stream->getBufferCapacityInFrames(), burst * 8);
+        if (burst > 0 && size > 0 && size < limit) {
+            stream->setBufferSizeInFrames(std::min(limit, size + burst));
         }
-        LOGE("Restart failed after %d attempts", kMaxRestartAttempts);
     }
+    xruns_ = count.value();
+    return xruns_;
 }
 
-void AudioEngine::setThreadAffinity() {
-    pid_t tid = gettid();
-    cpu_set_t cpuSet;
-    CPU_ZERO(&cpuSet);
-    CPU_SET(sched_getcpu(), &cpuSet);
-    if (sched_setaffinity(tid, sizeof(cpu_set_t), &cpuSet) != 0) {
-        LOGW("Failed to set thread affinity");
+AudioEngine::~AudioEngine() {
+    if (stream && !playback->failed.load()) {
+        stream->requestStop();
+        stream->close();
     }
 }

@@ -1,0 +1,26 @@
+package ru.audiosynchronizer.sync
+
+import ru.audiosynchronizer.audio.AudioStats
+import ru.audiosynchronizer.protocol.*
+
+enum class Role { HOME, HOST, LISTENER, SOLO }
+enum class Phase { EMPTY, DECODING, SENDING, RECEIVING, CLEARING, READY, PRIMING, COUNTDOWN, PLAYING, PAUSED, ENDED }
+
+data class PlayerState(
+    val phase: Phase = Phase.EMPTY,
+    val track: Track? = null,
+    val progress: Float = 0f,
+    val positionNs: Long = 0,
+    val countdownNs: Long = 0,
+    val delayMs: Int = 0,
+    val output: Output = Output.BOTH,
+    val stats: AudioStats = AudioStats(),
+    val peaks: List<Float> = emptyList(),
+    val notice: String? = null,
+    val retrySend: Boolean = false
+) {
+    val playing get() = phase == Phase.PLAYING || phase == Phase.COUNTDOWN || phase == Phase.PRIMING
+    val working get() = phase in setOf(Phase.DECODING, Phase.SENDING, Phase.RECEIVING, Phase.CLEARING)
+    val canPlay get() = track != null && !working && !playing && !retrySend
+    val durationNs get() = track?.durationNs ?: 0L
+}
