@@ -5,6 +5,8 @@ import ru.audiosynchronizer.network.PreparedTrack
 import ru.audiosynchronizer.protocol.*
 import java.io.Closeable
 
+internal const val MAX_TRIM_MS = 250
+
 data class AudioStats(
     val renderedNs: Long = 0, val latencyNs: Long = -1, val callbacks: Long = 0,
     val signalFrames: Long = 0, val xruns: Long = -1, val lost: Boolean = false
@@ -49,7 +51,7 @@ class AudioEngine(track: PreparedTrack) : Closeable {
     }
 
     @Synchronized fun schedule(t: Timeline, offsetNs: Long, delayMs: Int, output: Output) {
-        val trim = delayMs.coerceIn(-250, 250)
+        val trim = delayMs.coerceIn(-MAX_TRIM_MS, MAX_TRIM_MS)
         if (ptr != 0L) nativeSchedule(ptr, outputRevision.forSchedule(t, trim),
             t.atNs - offsetNs + trim * MS, t.fromNs, output.ordinal)
     }

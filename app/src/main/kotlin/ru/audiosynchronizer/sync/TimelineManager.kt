@@ -1,5 +1,6 @@
 package ru.audiosynchronizer.sync
 
+import ru.audiosynchronizer.audio.MAX_TRIM_MS
 import ru.audiosynchronizer.protocol.MS
 import ru.audiosynchronizer.protocol.SECOND
 import ru.audiosynchronizer.protocol.Timeline
@@ -29,10 +30,22 @@ class TimelineManager {
         return commit(Timeline(++serial, now + lead, position.coerceAtLeast(0), playing))
     }
 
-    fun ackWaitMs(t: Timeline, now: Long, trimMs: Int): Long {
-        val earliest = t.atNs + trimMs.coerceIn(-250, 0) * MS
-        return ((earliest - now) / MS - 70).coerceAtLeast(1)
+    fun ackWaitMs(t: Timeline, now: Long): Long {
+        // Trim belongs to each device and can change even during the countdown.
+        // Leave 140 ms to deliver a cancellation before either output could start.
+        val earliest = t.atNs - MAX_TRIM_MS * MS
+        return ((earliest - now) / MS - 140).coerceAtLeast(1)
     }
+
+    // A delayed command must not start a speaker in the middle of a missed countdown.
+    // Use this listener's actual trim so a shorter lead from an older host still works.
+    fun missedStart(t: Timeline, now: Long, trimMs: Int): Boolean =
+        t.playing && now >= t.atNs + trimMs.coerceIn(-MAX_TRIM_MS, 0) * MS
+
+    // Keep the revision even for a missed start. A newer seek might already be
+    // on its way and can still use the primed output.
+    fun acceptForOutput(remote: Timeline, now: Long, trimMs: Int): Boolean =
+        accept(if (missedStart(remote, now, trimMs)) remote.copy(playing = false) else remote)
 
     // The host sends the final paused anchor after the latest allowed local output trim.
     // The listener must still be able to accept a seek while that decision is in flight.

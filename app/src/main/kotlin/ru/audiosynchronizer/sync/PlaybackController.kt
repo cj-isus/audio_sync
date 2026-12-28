@@ -69,7 +69,7 @@ class PlaybackController(
     }
 
     fun configure(delayMs: Int = current.delayMs, output: Output = current.output) {
-        update { it.copy(delayMs = delayMs.coerceIn(-250, 250), output = output) }
+        update { it.copy(delayMs = delayMs.coerceIn(-MAX_TRIM_MS, MAX_TRIM_MS), output = output) }
         applySchedule()
     }
 
@@ -170,7 +170,7 @@ class PlaybackController(
             awaitingAck = t.revision
             link.send(Anchor(t))
             guard = scope.launch {
-                delay(timeline.ackWaitMs(t, now, current.delayMs))
+                delay(timeline.ackWaitMs(t, now))
                 if (awaitingAck == t.revision) pause("Второй телефон не подтвердил старт. Попробуйте ещё раз.")
             }
         }
@@ -185,11 +185,27 @@ class PlaybackController(
 
     fun accept(t: Timeline) {
         checkWire(listener && source != null && t.fromNs <= current.durationNs && t.atNs - now <= 3 * SECOND)
-        if (!timeline.accept(t)) return
+        if (!timeline.acceptForOutput(t, now, current.delayMs)) return
         listenerRevision = maxOf(listenerRevision, t.revision)
         if (t.playing) {
-            if (device == null || t.atNs < now - 100 * MS) {
+            if (device == null) {
                 problem(Fault.OUTPUT)
+                return
+            }
+            if (!timeline.timeline.playing) {
+                // Withhold the Ack for this revision. An unversioned Pause could
+                // cancel a newer play the host already started after its timeout.
+                // Silence the output but keep it primed for a newer seek in flight.
+                guard?.cancel()
+                applySchedule()
+                update { it.copy(phase = Phase.PRIMING, positionNs = t.fromNs, countdownNs = 0L) }
+                guard = scope.launch {
+                    delay(3000)
+                    if (timeline.timeline.revision == t.revision && current.phase == Phase.PRIMING) {
+                        pauseAt(t.fromNs, tellPeer = false)
+                        notice("Команда пришла с задержкой. Нажмите «Играть» на первом телефоне ещё раз.")
+                    }
+                }
                 return
             }
             schedule(t)

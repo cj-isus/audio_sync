@@ -159,12 +159,56 @@ class SyncTest {
         val play = m.start(m.arm(), now, clock.roundTripNs, 0, 10 * SECOND)!!
         val seek = m.move(SECOND, now, true, clock.roundTripNs)
         for (t in listOf(play, seek)) {
-            val waitMs = m.ackWaitMs(t, now, -250)
+            val waitMs = m.ackWaitMs(t, now)
             assertTrue(waitMs > 240)
             assertTrue(now + waitMs * MS < t.atNs - 250 * MS)
-            assertEquals(m.ackWaitMs(t, now, 0), m.ackWaitMs(t, now, 250))
-            assertEquals(1L, m.ackWaitMs(t, t.atNs, 0))
+            assertEquals(1L, m.ackWaitMs(t, t.atNs))
         }
+    }
+
+    @Test fun missingAckLeavesTimeToCancelEvenWhenOnlyTheListenerPlaysEarly() {
+        val m = TimelineManager()
+        val now = 42 * SECOND
+        for (rtt in listOf(0L, 4L, 50L, 120L, 240L)) {
+            val start = m.start(m.arm(), now, rtt * MS, 0, 30 * SECOND)!!
+            val seek = m.move(2 * SECOND, now, true, rtt * MS)
+            for (t in listOf(start, seek)) {
+                val wait = m.ackWaitMs(t, now)
+                assertTrue(wait > 240)
+                assertTrue(now + (wait + 140) * MS <= t.atNs - 250 * MS)
+                assertEquals(wait - 12, m.ackWaitMs(t, now + 12 * MS))
+            }
+        }
+    }
+
+    @Test fun listenerRejectsLatePlayButStillAcceptsOlderHostsAndPausedAnchors() {
+        val m = TimelineManager()
+        val start = Timeline(1, 4 * SECOND, 0L, true)
+        assertFalse(m.missedStart(start, start.atNs - 300 * MS, -250))
+        assertFalse(m.missedStart(start, start.atNs - 250 * MS - 1, -250))
+        assertTrue(m.missedStart(start, start.atNs - 250 * MS, -250))
+        assertFalse(m.missedStart(start, start.atNs - MS, 0))
+        assertTrue(m.missedStart(start, start.atNs, 0))
+        assertTrue(m.missedStart(start, start.atNs + MS, 250))
+        assertFalse(m.missedStart(start.copy(playing = false), 10 * SECOND, -250))
+    }
+
+    @Test fun aMissedSeekStaysSilentWhileTheFollowingSeekCanStillStart() {
+        val sender = TimelineManager()
+        val receiver = TimelineManager()
+        val now = 15 * SECOND
+        val earlier = sender.move(5 * SECOND, now, true, 0)
+        val next = sender.move(9 * SECOND, now + 240 * MS, true, 0)
+        val arrival = now + 410 * MS
+        assertTrue(receiver.acceptForOutput(earlier, arrival, -250))
+        assertEquals(earlier.copy(playing = false), receiver.timeline)
+        assertTrue(receiver.acceptForOutput(next, arrival, -250))
+        assertEquals(next, receiver.timeline)
+        assertFalse(receiver.acceptForOutput(earlier, arrival, 0))
+        assertEquals(next, receiver.timeline)
+        val stop = sender.pause(9 * SECOND, arrival)
+        assertTrue(receiver.acceptForOutput(stop, arrival + SECOND, -250))
+        assertEquals(stop, receiver.timeline)
     }
 
     @Test fun userTrimTakesEffectOnceWithoutChangingWireRevision() {

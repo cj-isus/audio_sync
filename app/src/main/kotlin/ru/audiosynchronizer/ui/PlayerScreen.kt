@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import ru.audiosynchronizer.audio.CheckSignal
+import ru.audiosynchronizer.audio.MAX_TRIM_MS
 import ru.audiosynchronizer.network.PeerState
 import ru.audiosynchronizer.protocol.*
 import ru.audiosynchronizer.sync.*
@@ -331,7 +332,7 @@ fun TuningPage(session: SyncSession, role: Role, state: PlayerState, peer: PeerS
                     preview?.let { player.configure(delayMs=it) }
                     preview=null
                 },
-                valueRange=-250f..250f,modifier=Modifier.semantics {
+                valueRange=-MAX_TRIM_MS.toFloat()..MAX_TRIM_MS.toFloat(),modifier=Modifier.semantics {
                     contentDescription="Сдвиг звука в миллисекундах"
                     stateDescription=when {
                         delay < 0 -> "${-delay} мс раньше"
@@ -347,9 +348,9 @@ fun TuningPage(session: SyncSession, role: Role, state: PlayerState, peer: PeerS
                 Column(horizontalAlignment=Alignment.CenterHorizontally) {
                     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
                         val nudge = if (compact) Modifier.weight(1f) else Modifier
-                        TextButton(onClick={player.configure(state.delayMs-1)},modifier=nudge,enabled=state.delayMs > -250) {Text("−1 мс")}
+                        TextButton(onClick={player.configure(state.delayMs-1)},modifier=nudge,enabled=state.delayMs > -MAX_TRIM_MS) {Text("−1 мс")}
                         if (!compact) Reset()
-                        TextButton(onClick={player.configure(state.delayMs+1)},modifier=nudge,enabled=state.delayMs < 250) {Text("+1 мс")}
+                        TextButton(onClick={player.configure(state.delayMs+1)},modifier=nudge,enabled=state.delayMs < MAX_TRIM_MS) {Text("+1 мс")}
                     }
                     if (compact) Reset()
                 }
