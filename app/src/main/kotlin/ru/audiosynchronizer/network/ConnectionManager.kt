@@ -53,38 +53,64 @@ class ConnectionManager(
         }
     }
 
+    private data class Peer(
+        val link: PeerTls.Link,
+        val source: DataInputStream,
+        val output: DataOutputStream,
+        val hello: Hello
+    )
+
+    private fun greet(client: Socket): Peer {
+        checkOpen()
+        client.tcpNoDelay = true
+        client.soTimeout = 8000
+        client.keepAlive = true
+        val link = tls.open(client, endpoint == null, expectedPin ?: endpoint?.pin)
+        val source = DataInputStream(link.socket.inputStream.buffered(CHUNK_BYTES))
+        val output = DataOutputStream(link.socket.outputStream.buffered(CHUNK_BYTES))
+        val name = displayTitle(nickname.take(48 - RESUME_SUFFIX.length))
+        MessageCodec.write(output, Hello(name + RESUME_SUFFIX))
+        val hello = MessageCodec.read(source) as? Hello ?: throw ProtocolError()
+        return Peer(link, source, output, hello)
+    }
+
+    private suspend fun open(onListening: suspend (Int) -> Unit): Peer {
+        if (endpoint != null) {
+            val socket = Socket().also { raw = it }
+            checkOpen()
+            socket.connect(InetSocketAddress(endpoint.address(), port), 4500)
+            return greet(socket)
+        }
+        ServerSocket().use { server ->
+            listener = server
+            checkOpen()
+            server.reuseAddress = true
+            server.bind(InetSocketAddress(port), 1)
+            onListening(server.localPort)
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val incoming = server.accept().also { raw = it }
+                try {
+                    checkWire(Endpoint.local(incoming.inetAddress) || incoming.inetAddress.isLoopbackAddress)
+                    return greet(incoming)
+                } catch (e: IOException) {
+                    // A previous pair can still be retrying this address. Keep the
+                    // same invitation until a peer has actually exchanged Hello.
+                    // Recovery has its own retry window and a fixed identity.
+                    if (expectedPin != null || closed.get()) throw e
+                    runCatching { incoming.close() }
+                }
+            }
+        }
+    }
+
     suspend fun run(
         onListening: suspend (Int) -> Unit,
         onLink: suspend (pin: String, code: String, name: String) -> Unit,
         onPacket: suspend (Message, Long) -> Unit
     ) = withContext(Dispatchers.IO) {
         try {
-            val client = if (endpoint == null) {
-                val server = ServerSocket().also { listener = it }
-                checkOpen()
-                server.reuseAddress = true
-                server.bind(InetSocketAddress(port), 1)
-                onListening(server.localPort)
-                val incoming = server.accept().also { raw = it }
-                server.close()
-                checkWire(Endpoint.local(incoming.inetAddress) || incoming.inetAddress.isLoopbackAddress)
-                incoming
-            } else {
-                val socket = Socket().also { raw = it }
-                checkOpen()
-                socket.connect(InetSocketAddress(endpoint.address(), port), 4500)
-                socket
-            }
-            checkOpen()
-            client.tcpNoDelay = true
-            client.soTimeout = 8000
-            client.keepAlive = true
-            val link = tls.open(client, endpoint == null, expectedPin ?: endpoint?.pin)
-            val source = DataInputStream(link.socket.inputStream.buffered(CHUNK_BYTES))
-            val output = DataOutputStream(link.socket.outputStream.buffered(CHUNK_BYTES))
-            val name = displayTitle(nickname.take(48 - RESUME_SUFFIX.length))
-            MessageCodec.write(output, Hello(name + RESUME_SUFFIX))
-            val hello = MessageCodec.read(source) as? Hello ?: throw ProtocolError()
+            val (link, source, output, hello) = open(onListening)
             supportsResume = hello.name.endsWith(RESUME_SUFFIX)
             lastPacket = nowNs()
             coroutineScope {

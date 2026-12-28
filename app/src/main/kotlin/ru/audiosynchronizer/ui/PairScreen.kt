@@ -36,6 +36,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.*
 import ru.audiosynchronizer.network.*
@@ -227,6 +228,10 @@ private fun Join(session: SyncSession, back: () -> Unit) {
         },onDismiss = { scan = false })
         return
     }
+    LifecycleStartEffect(session) {
+        session.link.setSearchVisible(true)
+        onStopOrDispose { session.link.setSearchVisible(false) }
+    }
     Page {
         TopBar("Подключиться",back)
         Heading("Найдите пару", "Подключитесь к тому же Wi-Fi и откройте «Создать пару» на первом телефоне.")
@@ -243,7 +248,7 @@ private fun Join(session: SyncSession, back: () -> Unit) {
                     Status(if (search.found.isEmpty()) "Поиск рядом" else "Пары в вашей сети",
                         Mint,search.searching && search.found.isEmpty())
                 }
-                IconButton(onClick={ session.discovery.discover() }) {
+                IconButton(onClick={ session.link.setSearchVisible(true) }) {
                     Icon(Icons.Filled.Refresh,"Обновить список",tint=Mint)
                 }
             }

@@ -71,7 +71,12 @@ class RoomLink(
     fun search() {
         reset()
         state.value = PeerState(LinkStep.SEARCH)
-        discovery.discover()
+    }
+
+    fun setSearchVisible(visible: Boolean) {
+        // A late lifecycle callback must not cancel advertising or a recovery.
+        if (state.value.step != LinkStep.SEARCH) return
+        if (visible) discovery.discover() else discovery.stopAll()
     }
 
     fun start(endpoint: Endpoint? = null) {

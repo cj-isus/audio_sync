@@ -11,6 +11,69 @@ import java.net.*
 import java.util.concurrent.*
 
 class PairTransportTest {
+    @Test fun previousRoomRetryDoesNotConsumeNewInvitation() = runBlocking {
+        val host = PeerTls.create()
+        val oldRoom = PeerTls.create().pin
+        val listener = PeerTls.create()
+        val server = ConnectionManager(host, null, "Host", null, System::nanoTime, port = 0)
+        val port = CompletableDeferred<Int>()
+        val accepted = CompletableDeferred<String>()
+        val job = launch(Dispatchers.IO) {
+            server.run({ assertTrue(port.complete(it)) }, { pin, code, name ->
+                assertEquals(listener.pin, pin)
+                assertEquals("Listener", name)
+                assertTrue(accepted.complete(code))
+            }, { message, _ -> assertEquals(Message.Leave, message) })
+        }
+        try {
+            val number = withTimeout(5000) { port.await() }
+            val local = InetAddress.getLoopbackAddress()
+            // The previous room is still trying to recover on the same address.
+            repeat(2) {
+                Socket(local, number).use { client ->
+                    client.soTimeout = 5000
+                    assertThrows(ProtocolError::class.java) { listener.open(client, false, oldRoom) }
+                }
+            }
+            assertFalse(accepted.isCompleted)
+            Socket(local, number).use { client ->
+                client.soTimeout = 5000
+                val link = listener.open(client, false, host.pin)
+                val output = DataOutputStream(link.socket.outputStream)
+                MessageCodec.write(output, Message.Hello("Listener"))
+                assertTrue(MessageCodec.read(DataInputStream(link.socket.inputStream)) is Message.Hello)
+                assertEquals(link.code, withTimeout(5000) { accepted.await() })
+                MessageCodec.write(output, Message.Leave)
+                withTimeout(5000) { job.join() }
+            }
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test fun closingAnUnusedInvitationStopsTheListener() = runBlocking {
+        val server = ConnectionManager(PeerTls.create(), null, "Host", null, System::nanoTime, port = 0)
+        val port = CompletableDeferred<Int>()
+        val job = launch(Dispatchers.IO) {
+            try {
+                server.run({ port.complete(it) }, { _, _, _ -> fail() }, { _, _ -> fail() })
+            } catch (_: IOException) {
+                // close() interrupts accept() or the handshake already in progress.
+            }
+        }
+        try {
+            val number = withTimeout(5000) { port.await() }
+            Socket(InetAddress.getLoopbackAddress(), number).use { client ->
+                client.soTimeout = 5000
+                assertEquals(MessageCodec.MAGIC, DataInputStream(client.getInputStream()).readInt())
+                server.close()
+                withTimeout(2000) { job.join() }
+            }
+        } finally {
+            server.close()
+        }
+    }
+
     @Test fun resumeRequiresAnExplicitCapabilityOnEachConnection() = runBlocking {
         val host = PeerTls.create()
         val guest = PeerTls.create()
