@@ -7,15 +7,19 @@ import android.media.session.MediaSession
 import ru.audiosynchronizer.MainActivity
 import ru.audiosynchronizer.R
 import ru.audiosynchronizer.network.LinkStep
+import ru.audiosynchronizer.network.PeerState
 import ru.audiosynchronizer.sync.*
 
-data class NotificationState(val title: String, val subtitle: String, val pause: Boolean, val play: Boolean) {
+data class NotificationState(
+    val title: String, val subtitle: String, val pause: Boolean, val play: Boolean, val recovering: Boolean
+) {
     companion object {
-        fun from(role: Role, step: LinkStep, player: PlayerState): NotificationState {
+        fun from(role: Role, peer: PeerState, player: PlayerState): NotificationState {
+            val step = peer.step
             val label = when {
-                step == LinkStep.RETURNING -> "Восстанавливаем соединение"
-                step == LinkStep.VERIFY -> "Сверьте код на телефонах"
                 step == LinkStep.FAILED -> "Нет соединения"
+                peer.recovering || step == LinkStep.RETURNING -> "Восстанавливаем пару"
+                step == LinkStep.VERIFY -> "Сверьте код на телефонах"
                 role != Role.SOLO && step != LinkStep.ONLINE -> "Подключение по Wi-Fi"
                 player.phase == Phase.SENDING -> "Отправляем звук"
                 player.phase == Phase.CLEARING -> "Отменяем передачу"
@@ -30,8 +34,10 @@ data class NotificationState(val title: String, val subtitle: String, val pause:
                 role == Role.SOLO -> "Выберите запись"
                 else -> "Пара подключена"
             }
-            return NotificationState(player.track?.title ?: "Аудиосинхронизатор", label, player.playing,
-                role != Role.LISTENER && player.canPlay && (role == Role.SOLO || step == LinkStep.ONLINE))
+            return NotificationState(player.track?.title ?: "Аудиосинхронизатор", label,
+                player.playing && !peer.recovering,
+                role != Role.LISTENER && player.canPlay && (role == Role.SOLO || step == LinkStep.ONLINE),
+                peer.recovering)
         }
     }
 }
@@ -39,6 +45,7 @@ data class NotificationState(val title: String, val subtitle: String, val pause:
 class SyncNotification(private val context: Context) {
     private val channel = "pair-playback"
     private val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    private val controls = mutableMapOf<String, PendingIntent>()
 
     init {
         val c = NotificationChannel(channel, "Сеанс и плеер", NotificationManager.IMPORTANCE_LOW)
@@ -46,10 +53,18 @@ class SyncNotification(private val context: Context) {
         context.getSystemService(NotificationManager::class.java)?.createNotificationChannel(c)
     }
 
-    private fun command(action: String): PendingIntent = PendingIntent.getService(context, 0,
-        Intent(context, SyncService::class.java).setAction(action), flags)
+    private fun command(action: String) = controls.getOrPut(action) {
+        PendingIntent.getService(context, 0, Intent(context, SyncService::class.java).setAction(action), flags)
+    }
+
+    // Replacing a notification alone does not revoke commands held by the system UI.
+    fun revokeControls() {
+        controls.values.forEach { it.cancel() }
+        controls.clear()
+    }
 
     fun build(state: NotificationState, token: MediaSession.Token): Notification {
+        if (state.recovering) revokeControls()
         val open = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP), flags)
         val builder = Notification.Builder(context, channel)
@@ -67,8 +82,10 @@ class SyncNotification(private val context: Context) {
             builder.addAction(Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(context, icon),
                 label, command(if (state.pause) SyncService.PAUSE else SyncService.PLAY)).build())
         }
+        // While reconnecting, route the user to the screen that confirms discarding the track.
         builder.addAction(Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(context, R.drawable.ic_stat),
-            "Завершить", command(SyncService.END)).build())
+            if (state.recovering) "Открыть" else "Завершить",
+            if (state.recovering) open else command(SyncService.END)).build())
         if (state.pause || state.play) {
             builder.setStyle(Notification.MediaStyle().setMediaSession(token).setShowActionsInCompactView(0, 1))
         }

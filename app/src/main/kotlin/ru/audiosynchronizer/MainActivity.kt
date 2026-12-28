@@ -40,14 +40,15 @@ private fun MainApp(session: SyncSession) {
         }
         if (role == Role.HOME) leave = false
     }
-    DisposableEffect(role, peer.step) {
-        screen.keepScreenOn = role != Role.HOME && role != Role.SOLO &&
+    DisposableEffect(role, peer.step, peer.recovering) {
+        screen.keepScreenOn = !peer.recovering && role != Role.HOME && role != Role.SOLO &&
             peer.step in setOf(LinkStep.WAIT, LinkStep.VERIFY, LinkStep.SYNC)
         onDispose { screen.keepScreenOn = false }
     }
     val back: () -> Unit = {
         when {
             page.isNotEmpty() -> page = ""
+            peer.recovering -> leave = true
             role == Role.LISTENER && peer.step in setOf(LinkStep.FAILED, LinkStep.CONNECTING, LinkStep.VERIFY) ->
                 session.backToSearch()
             peer.step == LinkStep.ONLINE || peer.step == LinkStep.RETURNING || player.playing || player.working -> leave = true

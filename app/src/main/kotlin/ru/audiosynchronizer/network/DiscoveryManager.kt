@@ -22,6 +22,7 @@ data class Search(
 
 /** Keep DNS-SD optional. Devices with blocked multicast can still use the QR or a typed IPv4. */
 class DiscoveryManager(context: Context) {
+    internal val wifiReturn = WifiReturnSignal(context)
     private val manager = context.getSystemService(NsdManager::class.java)
     private val main = Handler(Looper.getMainLooper())
     private var publishing: NsdManager.RegistrationListener? = null
@@ -96,7 +97,10 @@ class DiscoveryManager(context: Context) {
             main.post {
                 if (search !== owner || resolving != key) return@post
                 resolving = null
-                val present = queue.remove(key) != null
+                // A lost/found callback can replace this entry while the old
+                // address is still resolving. Keep the replacement in the queue.
+                val present = queue[key] === info
+                if (present) queue.remove(key)
                 if (present && resolved != null && resolved.port == PORT) {
                     val candidates = if (Build.VERSION.SDK_INT >= 34) resolved.hostAddresses else listOfNotNull(resolved.host)
                     val host = candidates.firstOrNull { Endpoint.local(it) }?.hostAddress

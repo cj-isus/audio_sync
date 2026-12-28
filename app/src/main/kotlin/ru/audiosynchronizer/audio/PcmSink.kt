@@ -89,6 +89,11 @@ object CheckSignal {
     const val RATE = 48000
     const val SECONDS = 30
 
+    // Both players recognise the built-in signal by its reserved, sanitised title.
+    fun fileTitle(raw: String): String = displayTitle(raw).let {
+        if (it == TITLE) "$TITLE (файл)" else it
+    }
+
     fun write(sink: PcmSink, check: () -> Unit = {}) {
         val second = ByteBuffer.allocate(RATE * 4).order(ByteOrder.LITTLE_ENDIAN)
         for (frame in 0 until RATE / 10) {

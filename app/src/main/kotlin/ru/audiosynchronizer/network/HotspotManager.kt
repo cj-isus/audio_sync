@@ -15,7 +15,8 @@ data class HotspotInfo(
     val ssid: String? = null,
     val passphrase: String? = null,
     val starting: Boolean = false,
-    val error: String? = null
+    val error: String? = null,
+    val stoppedBySystem: Boolean = false
 )
 
 class HotspotManager(private val context: Context) {
@@ -65,8 +66,9 @@ class HotspotManager(private val context: Context) {
 
             override fun onStopped() {
                 if (generation == request) {
+                    val wasRunning = reservation != null
                     reservation = null
-                    fail("Точка доступа выключена. Подключитесь к Wi-Fi или создайте её снова.")
+                    fail("Точка доступа выключена. Подключитесь к Wi-Fi или создайте её снова.", wasRunning)
                 }
             }
 
@@ -93,9 +95,9 @@ class HotspotManager(private val context: Context) {
         }
     }
 
-    private fun fail(reason: String) {
+    private fun fail(reason: String, stoppedBySystem: Boolean = false) {
         ++generation
-        state.value = HotspotInfo(error = reason)
+        state.value = HotspotInfo(error = reason, stoppedBySystem = stoppedBySystem)
     }
 
     fun stop() {

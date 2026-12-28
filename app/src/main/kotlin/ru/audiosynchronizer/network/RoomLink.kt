@@ -22,7 +22,8 @@ data class PeerState(
     val jitterNs: Long = 0,
     val samples: Int = 0,
     val message: String? = null,
-    val attempt: Int = 0
+    val attempt: Int = 0,
+    val recovering: Boolean = false
 )
 
 interface LinkEvents {
@@ -53,7 +54,9 @@ class RoomLink(
     private var probes: Job? = null
     private var timeout: Job? = null
     private var generation = 0L
-    private var attempt = 0
+    private var recovery: ReconnectWindow? = null
+    private var recoveryTimer: Job? = null
+    private var pendingWake: CompletableDeferred<Unit>? = null
     private var left = false
     private var lastGoodSample = 0L
     @Volatile private var lastDataAt = 0L
@@ -89,15 +92,64 @@ class RoomLink(
     }
 
     fun retry() {
-        attempt = 0
+        if (state.value.step != LinkStep.FAILED) return
+        if (trusted != null) beginRecovery()
         if (identity == null) start(target) else connect()
+    }
+
+    private fun beginRecovery(): ReconnectWindow {
+        recovery?.let { return it }
+        val window = ReconnectWindow(isHost, SystemClock.elapsedRealtime())
+        recovery = window
+        recoveryTimer = scope.launch {
+            delay(window.remainingMs(SystemClock.elapsedRealtime()))
+            if (recovery === window) expired()
+        }
+        fun advertiseOrFind() {
+            if (isHost) identity?.let { discovery.publish(it.pin.take(4).uppercase()) }
+            else discovery.discover()
+        }
+        advertiseOrFind()
+        // A Wi-Fi address is only a hint. It may arrive before the first wait,
+        // while a socket is connecting, or never (e.g. a restricted device).
+        discovery.wifiReturn.watch {
+            if (recovery === window) {
+                if (discovery.status.value.warning != null) advertiseOrFind()
+                if (!isHost) pendingWake?.complete(Unit)
+            }
+        }
+        return window
+    }
+
+    private fun stopRecovery() {
+        recovery = null
+        recoveryTimer?.cancel()
+        recoveryTimer = null
+        pendingWake = null
+        discovery.wifiReturn.stop()
+        discovery.stopAll()
+    }
+
+    private fun expired() {
+        generation++
+        timeout?.cancel()
+        probes?.cancel()
+        connection?.close()
+        connection = null
+        task?.cancel()
+        fail(if (isHost) "Второй телефон не вернулся." else "Первый телефон не отвечает.")
     }
 
     private fun connect() {
         val cert = identity ?: return
+        val window = recovery
+        if (window?.remainingMs(SystemClock.elapsedRealtime()) == 0L) return expired()
         val token = ++generation
-        val resume = trusted != null
-        val link = ConnectionManager(cert, target, if (isHost) "Первый телефон" else "Второй телефон",
+        val resume = window != null
+        val address = target?.let { endpoint ->
+            window?.destination(endpoint, requireNotNull(trusted), discovery.status.value.found) ?: endpoint
+        }
+        val link = ConnectionManager(cert, address, if (isHost) "Первый телефон" else "Второй телефон",
             trusted, ::localTimeNs)
         connection?.close()
         connection = link
@@ -111,7 +163,8 @@ class RoomLink(
             isHost -> LinkStep.STARTING
             else -> LinkStep.CONNECTING
         }
-        state.value = PeerState(step, pin = if (isHost) cert.pin else null, attempt = attempt)
+        state.value = PeerState(step, pin = if (isHost) cert.pin else null,
+            attempt = window?.attempt ?: 0, recovering = resume)
         task = scope.launch {
             var failure: Exception? = null
             try {
@@ -127,11 +180,13 @@ class RoomLink(
                     onLink = { pin, code, name ->
                         withContext(Dispatchers.Main.immediate) {
                             if (token == generation) {
-                                discovery.stopAll()
+                                if (resume) target = address else discovery.stopAll()
                                 candidate = pin
                                 state.value = state.value.copy(step = LinkStep.VERIFY, code = code, peerName = name)
-                                armTimeout(90_000, "Время сверки истекло. Подключитесь ещё раз.")
-                                if (resume) confirm()
+                                if (resume) {
+                                    armTimeout(10_000, "Нет подтверждения от другого телефона.")
+                                    confirm()
+                                } else armTimeout(90_000, "Время сверки истекло. Подключитесь ещё раз.")
                             }
                         }
                     },
@@ -154,7 +209,6 @@ class RoomLink(
                 if (token == generation) disconnected(failure)
             }
         }
-        if (resume && isHost) armTimeout(30_000, "Второй телефон не вернулся. Проверьте сеть и повторите.")
     }
 
     private fun armTimeout(ms: Long, message: String) {
@@ -163,6 +217,12 @@ class RoomLink(
         timeout = scope.launch {
             delay(ms)
             if (generation == token) {
+                // A failed handshake consumes time in the same recovery window.
+                // Let the transport's finally block start another attempt.
+                if (recovery != null) {
+                    connection?.close()
+                    return@launch
+                }
                 generation++
                 connection?.close()
                 connection = null
@@ -185,16 +245,17 @@ class RoomLink(
         state.value = state.value.copy(step = LinkStep.SYNC, code = "")
         armTimeout(17_000, "Не удалось сверить часы. Попробуйте сеть с меньшей задержкой.")
         if (!isHost) {
+            val owner = connection ?: return
             lastGoodSample = localTimeNs()
             probes = scope.launch {
-                while (isActive) {
+                while (isActive && connection === owner) {
                     // Audio blocks can queue probes behind them. A large file is still
                     // making progress while these high-RTT samples are being filtered.
                     if (localTimeNs() - maxOf(lastGoodSample, lastDataAt) > 12 * SECOND) {
-                        connection?.close()
+                        owner.close()
                         break
                     }
-                    send(Ping(0))
+                    owner.send(Ping(0))
                     delay(if (clock.ready) 900 else 90)
                 }
             }
@@ -204,8 +265,9 @@ class RoomLink(
     private fun onlineNow() {
         if (state.value.step != LinkStep.SYNC) return
         timeout?.cancel()
-        attempt = 0
-        state.value = state.value.copy(step = LinkStep.ONLINE, attempt = 0)
+        if (recovery?.remainingMs(SystemClock.elapsedRealtime()) == 0L) return expired()
+        stopRecovery()
+        state.value = state.value.copy(step = LinkStep.ONLINE, attempt = 0, recovering = false)
         events.paired()
     }
 
@@ -248,19 +310,25 @@ class RoomLink(
         timeout?.cancel()
         probes?.cancel()
         connection = null
-        discovery.stopAll()
-        if (wasOnline || confirmed) events.interrupted()
+        if (wasOnline) events.interrupted()
         if (left && confirmed) {
             events.endedByOther()
             return
         }
-        if (confirmed && attempt < 6 && error !is ProtocolError && error !is BindException) {
-            attempt++
+        // A wrong or stale endpoint must never replace a trusted peer. Before
+        // authentication it can only fail this attempt. A protocol error from
+        // the authenticated participant remains terminal.
+        if (confirmed && (error !is ProtocolError || candidate == null)) {
+            val window = beginRecovery()
+            val waitMs = window.nextDelayMs(SystemClock.elapsedRealtime()) ?: return expired()
             val token = generation
-            state.value = PeerState(step = LinkStep.RETURNING, attempt = attempt)
+            state.value = PeerState(step = LinkStep.RETURNING, attempt = window.attempt, recovering = true)
+            val wake = CompletableDeferred<Unit>()
+            pendingWake = wake
             task = scope.launch {
-                delay(if (isHost) 250L else 750L + attempt * 450L)
-                if (generation == token) connect()
+                withTimeoutOrNull(waitMs) { wake.await() }
+                if (pendingWake === wake) pendingWake = null
+                if (generation == token && recovery === window) connect()
             }
             return
         }
@@ -275,7 +343,8 @@ class RoomLink(
     }
 
     private fun fail(reason: String) {
-        state.value = PeerState(step = LinkStep.FAILED, message = reason)
+        stopRecovery()
+        state.value = PeerState(step = LinkStep.FAILED, message = reason, recovering = trusted != null)
     }
 
     fun send(message: Message) { connection?.send(message) }
@@ -299,12 +368,11 @@ class RoomLink(
         task = null
         timeout?.cancel()
         probes?.cancel()
-        attempt = 0
+        stopRecovery()
         identity = null
         trusted = null
         candidate = null
         target = null
-        discovery.stopAll()
         state.value = PeerState()
     }
 }

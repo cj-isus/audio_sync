@@ -14,6 +14,13 @@ import java.nio.ByteOrder
 class AudioAndTransferTest {
     @get:Rule val folder = TemporaryFolder()
 
+    @Test fun documentProviderCannotImpersonateTheBuiltInSignalByName() {
+        assertEquals("Проверка ритма (файл)", CheckSignal.fileTitle(CheckSignal.TITLE))
+        assertEquals("Проверка ритма (файл)", CheckSignal.fileTitle(" Проверка \u202eритма  "))
+        assertEquals("Проверка ритма.flac", CheckSignal.fileTitle("Проверка ритма.flac"))
+        assertEquals("Аудиофайл", CheckSignal.fileTitle("\u0000"))
+    }
+
     private fun little(n: Int) = ByteBuffer.allocate(n).order(ByteOrder.LITTLE_ENDIAN)
     private fun wav(rate: Int = 44100, channels: Int = 1, raw: ByteArray, bits: Int = 16): ByteArray {
         val n = 54 + raw.size

@@ -245,6 +245,7 @@ class PlaybackController(
     }
 
     fun seek(ns: Long) {
+        if (host && !link.online) return
         if (listener || source == null || current.working || current.phase == Phase.PRIMING || current.retrySend) return
         val target = ns.coerceIn(0, current.durationNs)
         if (current.playing && target < current.durationNs) {

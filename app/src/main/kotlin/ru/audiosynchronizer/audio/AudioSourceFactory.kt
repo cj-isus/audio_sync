@@ -60,7 +60,7 @@ object AudioSourceFactory {
                     if (size > 0 && count != size) throw AudioProblem("Файл прочитан не полностью. Выберите его ещё раз.")
                 }
             }
-            return PcmSink(dir, title).use { sink ->
+            return PcmSink(dir, CheckSignal.fileTitle(title)).use { sink ->
                 val report: (Float) -> Unit = {
                     task.ensureActive()
                     progress(0.15f + 0.85f * it)

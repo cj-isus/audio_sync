@@ -15,6 +15,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import ru.audiosynchronizer.App
 import ru.audiosynchronizer.network.LinkStep
+import ru.audiosynchronizer.network.PeerState
 import ru.audiosynchronizer.protocol.MS
 import ru.audiosynchronizer.sync.*
 
@@ -38,22 +39,24 @@ class SyncService : Service() {
         media.setCallback(object : MediaSession.Callback() {
             override fun onPlay() = session.player.play()
             override fun onPause() = session.player.pause()
-            override fun onStop() = session.leave()
+            override fun onStop() = endFromControls()
             override fun onSeekTo(pos: Long) = session.player.seek(pos * MS)
         })
         scope.launch {
             combine(session.role, session.link.status, session.player.status) { role, peer, state ->
-                Triple(role, peer.step, state)
-            }.collect { (role, step, state) ->
-                if (role != Role.HOME) render(role, step, state)
+                Triple(role, peer, state)
+            }.collect { (role, peer, state) ->
+                if (role != Role.HOME) render(role, peer, state)
             }
         }
         scope.launch {
             var active = SystemClock.elapsedRealtime()
             while (isActive) {
                 val player = session.player.current
+                val peer = session.link.status.value
                 val work = player.playing || player.working ||
-                    session.link.status.value.step in setOf(LinkStep.SYNC, LinkStep.RETURNING)
+                    peer.step == LinkStep.SYNC || peer.step == LinkStep.RETURNING ||
+                    (peer.recovering && peer.step != LinkStep.FAILED)
                 locks.update(work)
                 val now = SystemClock.elapsedRealtime()
                 if (work) active = now
@@ -66,8 +69,8 @@ class SyncService : Service() {
         }
     }
 
-    private fun render(role: Role, step: LinkStep, state: PlayerState) {
-        val view = NotificationState.from(role, step, state)
+    private fun render(role: Role, peer: PeerState, state: PlayerState) {
+        val view = NotificationState.from(role, peer, state)
         val playerVisible = state.track != null && !state.working
         if (last != view) {
             val types = if (Build.VERSION.SDK_INT < 29) 0 else {
@@ -81,7 +84,7 @@ class SyncService : Service() {
                 stopSelf()
                 return
             }
-            media.isActive = playerVisible
+            media.isActive = playerVisible && !view.recovering
             media.setMetadata(MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, view.title)
                 .putString(MediaMetadata.METADATA_KEY_ARTIST, "Аудиосинхронизатор")
@@ -91,7 +94,7 @@ class SyncService : Service() {
         val now = SystemClock.elapsedRealtime()
         if (playerVisible && (last != view || now - lastUpdate > 2000 ||
                 kotlin.math.abs(lastPosition - position) > 2500 || (!state.playing && lastPosition != position))) {
-            var actions = PlaybackState.ACTION_STOP
+            var actions = if (view.recovering) 0L else PlaybackState.ACTION_STOP
             if (view.pause) actions = actions or PlaybackState.ACTION_PAUSE
             if (view.play) actions = actions or PlaybackState.ACTION_PLAY
             if (role != Role.LISTENER && (view.pause || view.play)) actions = actions or PlaybackState.ACTION_SEEK_TO
@@ -108,6 +111,12 @@ class SyncService : Service() {
         last = view
     }
 
+    // Android may still deliver the previous notification's action while replacing it.
+    // Let the recovery screen confirm discarding the retained track in that case.
+    private fun endFromControls() {
+        if (!session.link.status.value.recovering) session.leave()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (session.role.value == Role.HOME) {
             stopSelf(startId)
@@ -116,7 +125,7 @@ class SyncService : Service() {
         when (intent?.action) {
             PAUSE -> session.player.pause()
             PLAY -> session.player.play()
-            END -> session.leave()
+            END -> endFromControls()
         }
         return START_NOT_STICKY
     }
@@ -129,6 +138,7 @@ class SyncService : Service() {
     override fun onDestroy() {
         scope.cancel()
         locks.update(false)
+        notifications.revokeControls()
         media.release()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         super.onDestroy()

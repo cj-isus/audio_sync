@@ -48,8 +48,17 @@ import ru.audiosynchronizer.ui.theme.*
 fun PairScreen(session: SyncSession, role: Role, peer: PeerState, back: () -> Unit) {
     val host = role == Role.HOST
     val accent = if (host) Amber else Mint
-    val label = if (host) "Создать пару" else "Подключиться"
-    when (peer.step) {
+    val label = when {
+        peer.recovering -> if (host) "Первый телефон" else "Второй телефон"
+        host -> "Создать пару"
+        else -> "Подключиться"
+    }
+    // A trusted pair verifies its identity and synchronizes its clocks automatically.
+    val step = if (peer.recovering && peer.step != LinkStep.FAILED) LinkStep.RETURNING else peer.step
+    val guidance = if (host && peer.recovering && session.hotspot.info.collectAsStateWithLifecycle().value.stoppedBySystem)
+        "Точка доступа выключена. Включите раздачу в настройках и подключите второй телефон или выберите общую сеть Wi-Fi."
+    else "Верните оба телефона в одну сеть Wi-Fi."
+    when (step) {
         LinkStep.SEARCH -> Join(session, back)
         LinkStep.WAIT -> Host(session, peer.pin, back)
         LinkStep.VERIFY -> Page {
@@ -71,23 +80,35 @@ fun PairScreen(session: SyncSession, role: Role, peer: PeerState, back: () -> Un
         LinkStep.FAILED -> Page {
             TopBar(label,back)
             Heading("Нет соединения",peer.message)
+            if (peer.recovering) {
+                Info("$guidance Если кнопка «Попробовать снова» есть на обоих экранах, нажмите её сначала на первом телефоне, затем на втором.")
+            }
             Action("Попробовать снова",Mark.AGAIN,accent) { session.link.retry() }
-            if (!host) Action("Найти другую пару",filled=false) { session.backToSearch() }
-            Action("На главную",filled=false,tint=Muted) { session.leave() }
+            if (peer.recovering) {
+                Info("Если первый телефон сменил IP-адрес и повтор не помог, завершите сеанс и создайте пару заново.")
+                Action("Завершить сеанс",filled=false,tint=Muted,click=back)
+            } else {
+                if (!host) Action("Найти другую пару",filled=false) { session.backToSearch() }
+                Action("На главную",filled=false,tint=Muted) { session.leave() }
+            }
         }
         else -> Page {
             TopBar(label,back)
-            val (title,details) = when (peer.step) {
+            val (title,details) = when (step) {
                 LinkStep.SYNC -> "Сверяем часы" to "Измеряем задержку сети перед запуском звука."
                 LinkStep.RETURNING -> "Восстанавливаем пару" to
-                    "Воспроизведение остановлено. Верните оба телефона в одну сеть Wi-Fi."
+                    "$guidance После подключения звук останется на паузе."
                 LinkStep.CONNECTING -> "Ищем первый телефон" to "Оставьте экран с QR-кодом открытым."
                 else -> "Открываем пару" to "Готовим защищённое соединение по Wi-Fi."
             }
             Heading(title,details)
             LinearProgressIndicator(modifier=Modifier.fillMaxWidth(),color=accent,trackColor=Line)
-            if (peer.step == LinkStep.RETURNING && !host && peer.attempt > 0) Info("Попытка ${peer.attempt} из 6")
-            Action("Отменить",tint=Muted,filled=false) { session.leave() }
+            if (step == LinkStep.RETURNING) {
+                if (!host && peer.attempt > 0) Info("Попытка ${peer.attempt}")
+                Action("Завершить сеанс",tint=Muted,filled=false,click=back)
+            } else {
+                Action("Отменить",tint=Muted,filled=false) { session.leave() }
+            }
         }
     }
 }
