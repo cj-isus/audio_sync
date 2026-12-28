@@ -155,7 +155,7 @@ class RoomLink(
             window?.destination(endpoint, requireNotNull(trusted), discovery.status.value.found) ?: endpoint
         }
         val link = ConnectionManager(cert, address, if (isHost) "Первый телефон" else "Второй телефон",
-            trusted, ::localTimeNs)
+            trusted, ::localTimeNs, prepareSocket = discovery.wifiRoute::bind)
         connection?.close()
         connection = link
         clock = ClockSynchronizer()

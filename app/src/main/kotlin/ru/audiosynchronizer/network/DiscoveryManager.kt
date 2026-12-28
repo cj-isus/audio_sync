@@ -23,6 +23,7 @@ data class Search(
 /** Keep DNS-SD optional. Devices with blocked multicast can still use the QR or a typed IPv4. */
 class DiscoveryManager(context: Context) {
     internal val wifiReturn = WifiReturnSignal(context)
+    internal val wifiRoute = LocalWifiRoute(context)
     private val manager = context.getSystemService(NsdManager::class.java)
     private val main = Handler(Looper.getMainLooper())
     private var publishing: NsdManager.RegistrationListener? = null

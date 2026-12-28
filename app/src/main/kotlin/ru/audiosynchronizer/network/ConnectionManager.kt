@@ -9,6 +9,7 @@ import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -25,7 +26,8 @@ class ConnectionManager(
     private val nickname: String,
     private val expectedPin: String?,
     private val nowNs: () -> Long,
-    private val port: Int = PORT
+    private val port: Int = PORT,
+    private val prepareSocket: (Socket, InetAddress) -> Unit = { _, _ -> }
 ) : Closeable {
     private val pending = Channel<Message>(24)
     // Keep room for commands and bound clock-probe queueing on slower Wi-Fi links.
@@ -60,6 +62,34 @@ class ConnectionManager(
         val hello: Hello
     )
 
+    private data class Received(val message: Message, val atNs: Long)
+
+    private suspend fun readPackets(source: DataInputStream, packets: Channel<Received>) {
+        try {
+            while (!closed.get()) {
+                val msg = MessageCodec.read(source)
+                if (closed.get()) break
+                val now = nowNs()
+                lastPacket = now
+                when (msg) {
+                    is Ping -> {
+                        checkWire(endpoint == null)
+                        send(Pong(msg.t1, now, 0))
+                    }
+                    Heartbeat -> Unit
+                    is Hello -> throw ProtocolError()
+                    else -> packets.send(Received(msg, now))
+                }
+                if (msg == Leave) break
+            }
+        } catch (e: IOException) {
+            // Deliver complete records in wire order, then propagate the read failure.
+            packets.close(e)
+        } finally {
+            packets.close()
+        }
+    }
+
     private fun greet(client: Socket): Peer {
         checkOpen()
         client.tcpNoDelay = true
@@ -78,7 +108,10 @@ class ConnectionManager(
         if (endpoint != null) {
             val socket = Socket().also { raw = it }
             checkOpen()
-            socket.connect(InetSocketAddress(endpoint.address(), port), 4500)
+            val address = endpoint.address()
+            prepareSocket(socket, address)
+            checkOpen()
+            socket.connect(InetSocketAddress(address, port), 4500)
             return greet(socket)
         }
         ServerSocket().use { server ->
@@ -147,25 +180,20 @@ class ConnectionManager(
                         pending.trySend(Heartbeat)
                     }
                 }
+                // A busy main thread must not hide incoming heartbeats. Keep a single
+                // ordered consumer and bound read-ahead even for 64 KiB audio blocks.
+                val packets = Channel<Received>(3)
+                val reader = launch { readPackets(source, packets) }
                 try {
                     onLink(link.otherPin, link.code, hello.name.removeSuffix(RESUME_SUFFIX))
-                    while (isActive && !closed.get()) {
-                        val msg = MessageCodec.read(source)
-                        val now = nowNs()
-                        lastPacket = now
-                        when (msg) {
-                            is Ping -> {
-                                checkWire(endpoint == null)
-                                send(Pong(msg.t1, now, 0))
-                            }
-                            Heartbeat -> Unit
-                            is Hello -> throw ProtocolError()
-                            else -> onPacket(msg, now)
-                        }
-                        if (msg == Leave) break
+                    for (packet in packets) {
+                        // A local timeout or reset invalidates buffered playback commands.
+                        if (closed.get()) break
+                        onPacket(packet.message, packet.atNs)
                     }
                 } finally {
                     close()
+                    reader.cancel()
                     writer.cancel()
                     watchdog.cancel()
                 }

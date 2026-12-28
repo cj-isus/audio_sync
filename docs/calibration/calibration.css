@@ -1,0 +1,153 @@
+[hidden] { display: none !important }
+button, input { font: inherit; color: inherit; min-width: 0 }
+button, .choose, .choose label { cursor: pointer }
+button { border: 0; background: transparent; padding: 0 }
+button:disabled { opacity: .6; cursor: wait }
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, .92fr);
+  gap: clamp(2rem, 3vw + 1rem, 5rem);
+  align-items: start;
+  padding-block: clamp(1.7rem, 4vw, 4rem) var(--section);
+}
+.guide .label { margin-left: .3rem }
+.guide h1 { font-size: clamp(2.4rem, 1.65rem + 3.4vw, 4.65rem) }
+.guide h1 span { display: block }
+.guide .lead { max-width: 38ch }
+.procedure { list-style: none; padding: 0; counter-reset: step; margin-top: 2rem }
+.procedure li { position: relative; padding-inline-start: 3.15rem; counter-increment: step }
+.procedure li + li { margin-top: 1.65rem }
+.procedure li::before {
+  content: counter(step);
+  position: absolute;
+  inset: -.1rem auto auto 0;
+  display: grid;
+  place-items: center;
+  font-size: .96rem;
+  font-weight: 720;
+  line-height: 1;
+  width: 2.1rem;
+  height: 2.1rem;
+  color: var(--mint);
+  border-radius: 50%;
+  border: 1px solid #33564e;
+  background: #112725;
+}
+.procedure li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  inset: 2.45rem auto -1.08rem 1.05rem;
+  border-left: 1px solid var(--line);
+}
+.procedure h2, .meter h2 { font-size: 1.23rem; letter-spacing: -.025em; line-height: 1.35 }
+.procedure p { margin-block: .4rem; max-width: 52ch; line-height: 1.53 }
+.download-row, .download-signal, .sides, .result-buttons, .small-button {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .45rem 1.2rem;
+  align-items: center;
+}
+.download-row { margin-top: .9rem }
+.download-signal, .small-button {
+  border-radius: .85rem;
+  padding: .68rem 1.16rem;
+  font-weight: 660;
+  color: var(--mint);
+  line-height: 1.35;
+  border: 1px solid #47746b;
+  background: #10251f;
+  gap: .55rem;
+  justify-content: center;
+  text-decoration: none;
+}
+.download-signal:hover, .small-button:hover { border-color: var(--mint); background: #17362e; color: var(--paper) }
+.download-row small, .subtle { color: var(--text); font-size: .92rem }
+.sides { margin-top: .74rem; font-size: .96rem }
+.sides strong { font-weight: 630 }
+.sides strong:first-child, .channels div:first-child, .outputs div:first-child dd { color: var(--amber) }
+.sides strong:last-child, .channels div:last-child, .outputs div:last-child dd { color: var(--mint) }
+.workbench { container-type: inline-size; scroll-margin-block: 1rem }
+.meter {
+  padding: clamp(1.2rem, .45rem + 2.45vw, 2.4rem);
+  border: 1px solid #355057;
+  border-radius: 2rem;
+  background: radial-gradient(ellipse at 93% -10%, #1a3e39a6, transparent 57%), #122228;
+  box-shadow: 0 1.7rem 3.5rem #050f132b;
+}
+.meter h2 { font-size: clamp(1.4rem, 1.18rem + 1vw, 1.95rem); line-height: 1.22 }
+.channels {
+  color: var(--text);
+  margin: 1.6rem 0 1.5rem;
+  padding: 1rem 1.25rem;
+  border-radius: 1.2rem;
+  border: 1px solid var(--line);
+  background: linear-gradient(90deg, #0d1a1f, #0f2022);
+}
+.channels > div { display: grid; grid-template-columns: 1.2rem minmax(0, 1fr); align-items: center; gap: .65rem }
+.channels > div + div { margin-top: .45rem }
+.channels span { font-weight: 750; font-size: .87rem }
+.channels svg { display: block; width: 100%; aspect-ratio: 352 / 72; fill: none; stroke: currentColor; stroke-linecap: round; stroke-width: 3 }
+.channels .baseline { stroke-width: 1.45; opacity: .38; stroke-dasharray: 1.2 4.3 }
+.channels g { stroke-width: 3.4 }
+.meter p { max-width: 44ch }
+.choose { position: relative; margin-block: 1.5rem .85rem; border-radius: 1rem }
+.choose input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer }
+.choose:focus-within { outline: .17rem solid var(--amber); outline-offset: .3rem }
+.choose:hover label { background: #adf1dd }
+.choose svg, .download-signal svg { flex: 0 0 auto }
+#types { text-align: center; margin-inline: auto; line-height: 1.5 }
+#status:not(:empty), #error:not(:empty), #validation:not(:empty) { margin-top: 1.05rem }
+#error, #validation { color: #ffbaaa; font-weight: 560 }
+.plain { text-decoration: underline; text-underline-offset: .23em; padding-block: .75rem; color: var(--mint); font-weight: 580 }
+.plain:hover { color: var(--amber) }
+#demo { display: block; width: 100%; margin-top: 1.34rem; padding: 1.26rem 0 0; border-top: 1px solid var(--line) }
+#result h3 { font-size: clamp(1.6rem, 1rem + 1.36vw, 2.15rem); line-height: 1.19; margin-bottom: .85rem; letter-spacing: -.035em }
+.tag { font-size: .9rem; font-weight: 640; color: var(--mint); margin-bottom: .6rem }
+#result h4 { font-size: 1.08rem; margin: 0 0 .72rem; color: var(--paper) }
+#answer { margin-block: 1.35rem }
+.outputs, .trims { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(8rem, 100%), 1fr)); margin: .75rem 0 }
+.outputs div { border-left: 2px solid var(--line); padding-left: .76rem }
+.outputs dt { color: var(--text); font-size: .93rem }
+.outputs dd { margin: .15rem 0; font-size: clamp(1.4rem, 1rem + 1.2vw, 2rem); line-height: 1.1; font-weight: 730 }
+#tip { margin-top: .95rem }
+#result details { border-color: #39535b }
+#result summary { font-size: 1rem }
+#result details p { margin: .5rem 0 .85rem }
+.trims label { min-width: 0; font-weight: 600 }
+.trims input { display: block; width: 100%; border: 1px solid #5d7780; border-radius: .8rem; background: var(--ink); margin-top: .5rem; padding: .55rem .65rem }
+.trims input[aria-invalid="true"] { border-color: #ffbaaa }
+#recalculate { margin-bottom: 1rem }
+#result table { width: 100%; margin-block: .9rem; border-collapse: collapse; font-size: .9rem; font-variant-numeric: tabular-nums }
+#result caption { margin-bottom: .65rem; color: var(--text); text-align: left }
+#result th, #result td { border-bottom: 1px solid var(--line); text-align: right; padding: .24rem .12rem }
+#result tr > :first-child { text-align: left; color: var(--text) }
+#result tr > :last-child { color: var(--mint) }
+.graph svg { width: 100%; height: auto; display: block; color: var(--text); background: var(--ink); border-radius: .8rem }
+.result-buttons { margin-top: 1.35rem }
+.outputs dd, .trims input, .graph { font-variant-numeric: tabular-nums }
+@media (max-width: 55rem) {
+  .workspace { grid-template-columns: minmax(0, 1fr); gap: 2.25rem }
+  .guide h1 span { display: inline }
+  .guide .lead { max-width: 48ch }
+  .procedure p { max-width: 58ch }
+  .workbench { width: min(100%, 38rem) }
+}
+@media (max-width: 25rem) {
+  .procedure li { padding-inline-start: 2.6rem }
+  .procedure li::before { width: 1.9rem; height: 1.9rem }
+  .procedure li:not(:last-child)::after { left: .95rem }
+  .guide h1 { font-size: 2.1rem }
+  .meter { border-radius: 1.35rem; padding: 1rem }
+  .channels { padding: .7rem }
+  .meter .primary { padding-inline: .7rem }
+}
+@container (max-width: 22rem) {
+  #result table { font-size: .8rem; table-layout: fixed }
+  #result tr > :first-child { width: 10% }
+  #result th, #result td { padding-inline: 0 }
+  .result-buttons .primary { width: 100% }
+}
+@media (forced-colors: active) {
+  .channels svg { stroke: CanvasText }
+  .meter, .small-button, .choose, .download-signal { border: 1px solid ButtonText }
+}

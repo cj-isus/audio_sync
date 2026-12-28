@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0c161a">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Настройка задержки — Аудиосинхронизатор</title>
+  <meta name="description" content="Измерьте разницу между двумя динамиками по записи тестовых сигналов. Файл обрабатывается на вашем устройстве.">
+  <link rel="canonical" href="https://cj-isus.github.io/audio_sync/calibration/">
+  <link rel="icon" href="../media/wave.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="calibration.css">
+  <script defer src="measure.js"></script>
+  <script defer src="calibration.js"></script>
+</head>
+<body>
+  <a class="skip" href="#recording">К выбору записи</a>
+  <header class="frame bar">
+    <a class="brand" href="../"><img width="42" height="42" src="../media/wave.svg" alt="">Аудиосинхронизатор</a>
+    <nav aria-label="Меню"><a href="#recording">Выбрать запись</a><a href="#help">Вопросы</a></nav>
+  </header>
+  <main class="frame">
+    <div class="workspace">
+      <section aria-labelledby="heading" class="guide">
+        <p class="label"><span class="beacon"></span>Проверка динамиков</p>
+        <h1 id="heading">Настройка <span>задержки</span></h1>
+        <p class="lead">Запишите оба телефона на диктофон. По разнице между импульсами вы узнаете, какой сдвиг выставить на каждом.</p>
+        <ol class="procedure">
+          <li>
+            <h2>Скачайте сигнал на первый телефон</h2>
+            <p>Создайте пару и выберите этот файл в плеере. Громкость на обоих телефонах должна быть комфортной.</p>
+            <div class="download-row">
+              <a id="download" class="download-signal" download="pair-pulses.wav" hidden><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg> Скачать WAV</a>
+              <small>16 с · 2,93 МиБ</small>
+            </div>
+          </li>
+          <li>
+            <h2>Разделите каналы</h2>
+            <p>Откройте «Настроить звук» на каждом телефоне. Сбросьте сдвиг и отключите системный режим моно.</p>
+            <div class="sides"><strong>Первый · Левый</strong><strong>Второй · Правый</strong></div>
+            <p>Проверьте каналы на слух. По очереди приглушите каждый телефон. На первом должен остаться только низкий тон, на втором — только высокий. Верните одинаковую громкость и перемотайте к началу.</p>
+          </li>
+          <li>
+            <h2>Запишите 16 секунд целиком</h2>
+            <p>Поставьте диктофон или третье устройство на одинаковом расстоянии от динамиков. Начните запись в WAV и нажмите «Играть» на первом телефоне.</p>
+          </li>
+        </ol>
+      </section>
+      <section class="workbench" aria-labelledby="benchHeading" id="recording">
+        <div class="meter">
+          <h2 id="benchHeading">Запись с диктофона</h2>
+          <div class="channels" aria-hidden="true">
+            <div><span>Л</span><svg viewBox="0 0 352 72" focusable="false"><path class="baseline" d="M3 36H349"/><g id="waveL" transform="translate(129 36)"></g></svg></div>
+            <div><span>П</span><svg viewBox="0 0 352 72" focusable="false"><path class="baseline" d="M3 36H349"/><g id="waveR" transform="translate(220 36)"></g></svg></div>
+          </div>
+          <div id="selection">
+            <p>В записи должны быть слышны оба динамика. Файл обрабатывается в браузере без отправки на сервер и доступа к микрофону.</p>
+            <p class="subtle">Диапазон измерения — до 350 мс в обе стороны. Если звук отстаёт больше чем на треть секунды, сначала отключите Bluetooth и создайте пару заново.</p>
+            <div class="choose">
+              <input id="audioFile" type="file" accept=".wav,audio/wav,audio/x-wav" aria-describedby="types status error">
+              <label for="audioFile" class="primary">
+                <svg width="22" height="22" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M12 11v6M9 14h6"/></svg>
+                Выбрать WAV
+              </label>
+            </div>
+            <p id="types" class="subtle">PCM 16 бит · моно или стерео · от 6 до 60 с<br>16, 32, 44,1 или 48 кГц · до 12 МиБ</p>
+          </div>
+          <p role="status" id="status"></p>
+          <p role="alert" id="error"></p>
+          <noscript><p>Для расчёта и создания тестового файла включите JavaScript. Можно также воспользоваться measure_delay.py из комплекта проверки.</p></noscript>
+          <button type="button" class="plain" id="demo" hidden>Посмотреть пример расчёта</button>
+          <div id="result" hidden>
+            <p class="tag" id="origin"></p>
+            <h3 id="finding" tabindex="-1"></h3>
+            <p id="summary"></p>
+            <section id="answer" aria-labelledby="adjust">
+              <h4 id="adjust" tabindex="-1">Выставьте в плеерах</h4>
+              <dl id="values" class="outputs">
+                <div><dt>Первый · Левый</dt><dd id="outL"></dd></div>
+                <div><dt>Второй · Правый</dt><dd id="outR"></dd></div>
+              </dl>
+              <p id="tip"></p>
+            </section>
+            <details id="settings">
+              <summary>Сдвиг уже меняли?</summary>
+              <p id="existing">Укажите значения, с которыми записали этот проход. Можно указать от −250 до +250 мс.</p>
+              <div class="trims">
+                <label for="trimL">Первый, мс<input id="trimL" type="number" step="1" min="-250" max="250" required value="0" aria-describedby="existing validation"></label>
+                <label for="trimR">Второй, мс<input id="trimR" type="number" step="1" min="-250" max="250" required value="0" aria-describedby="existing validation"></label>
+              </div>
+              <button type="button" id="recalculate" class="small-button">Пересчитать</button>
+              <p id="validation" role="alert"></p>
+            </details>
+            <details id="trace">
+              <summary>Показания по каждому импульсу</summary>
+              <p id="traceNote">Время правого маркера минус время левого. Плюс означает, что правый прозвучал позже.</p>
+              <div class="graph" id="graph" aria-hidden="true"></div>
+              <table>
+                <caption>Время от начала записи, мс</caption>
+                <thead><tr><th scope="col">№</th><th scope="col">Левый</th><th scope="col">Правый</th><th scope="col">Разница</th></tr></thead>
+                <tbody id="rows"></tbody>
+              </table>
+            </details>
+            <div class="result-buttons">
+              <button type="button" class="primary" id="reset">Новая запись</button>
+              <button type="button" class="plain" id="reverse" hidden>Поменять стороны в примере</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+    <section class="section questions" id="help" aria-labelledby="faq">
+      <h2 id="faq">Как проверить результат</h2>
+      <div>
+        <details><summary>Чем этот файл отличается от «Проверки ритма»?</summary><p>Встроенный ритм помогает настроить звук на слух. В скачанном WAV левый и правый каналы звучат на разных частотах. Перед измерением по очереди убавьте громкость каждого телефона и убедитесь, что на каждом слышен только свой тон.</p></details>
+        <details><summary>Почему диктофон нужен отдельно?</summary><p>Внешняя запись учитывает путь от двух динамиков до одной точки. Если записывать звук на одном из телефонов пары, он может прервать воспроизведение или подавить собственный сигнал. Поставьте диктофон посередине и держите его неподвижно.</p></details>
+        <details><summary>Почему не получается измерить разницу?</summary><p>Нужно хотя бы шесть устойчивых пар импульсов с разницей до 350 мс. Выровняйте громкость, уберите посторонний звук. Если в комнате сильное эхо, немного передвиньте диктофон, сохранив равные расстояния до телефонов. Проверьте формат записи в диктофоне. Переименование MP3 в WAV не меняет формат.</p></details>
+        <details><summary>Насколько точна поправка?</summary><p>Шаг расчёта около 1 мс. На результат влияют отражения звука, расстояние и обработка диктофона. Метод рассчитан на небольшие расхождения. Если слышите отставание почти на секунду, сначала заново создайте пару.</p><p>Повторите тест после настройки и при смене наушников, динамиков или Bluetooth-устройств.</p></details>
+      </div>
+    </section>
+  </main>
+  <footer class="frame bar"><a href="../">О приложении</a><a href="../privacy/">Конфиденциальность</a></footer>
+</body>
+</html>

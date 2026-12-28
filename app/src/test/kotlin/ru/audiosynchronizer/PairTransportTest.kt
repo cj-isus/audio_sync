@@ -11,11 +11,53 @@ import java.net.*
 import java.util.concurrent.*
 
 class PairTransportTest {
+    private fun readReply(input: DataInputStream): Message {
+        // Heartbeats reset SO_TIMEOUT. Bound the whole wait with the real clock
+        // even when the connection under test uses a manually advanced clock.
+        val started = System.nanoTime()
+        while (System.nanoTime() - started < 5 * SECOND) {
+            val next = MessageCodec.read(input)
+            if (next != Message.Heartbeat) return next
+        }
+        throw SocketTimeoutException("No reply between heartbeats")
+    }
+
+    @Test fun outgoingSocketIsPreparedBeforeConnectAndDiscardedOnRouteLoss() = runBlocking {
+        val host = PeerTls.create()
+        val guest = PeerTls.create()
+        val target = Endpoint("192.168.43.1", host.pin)
+        val attempts = mutableListOf<Socket>()
+        val lost = IOException("Wi-Fi disappeared during bind")
+        for (trusted in listOf(null, host.pin)) {
+            val client = ConnectionManager(guest, target, "Guest", trusted, System::nanoTime,
+                prepareSocket = { socket, address ->
+                    assertEquals(target.address(), address)
+                    assertFalse(socket.isClosed)
+                    assertFalse(socket.isConnected)
+                    assertFalse(socket.isBound)
+                    attempts.add(socket)
+                    throw lost
+                })
+            try {
+                client.run({ fail() }, { _, _, _ -> fail() }, { _, _ -> fail() })
+                fail("Expected bind failure")
+            } catch (e: IOException) {
+                // Coroutine stack-trace recovery may wrap the original exception.
+                assertEquals(lost.message, e.message)
+                assertTrue(generateSequence<Throwable>(e) { it.cause }.any { it === lost })
+            }
+            assertTrue(attempts.last().isClosed)
+        }
+        assertEquals(2, attempts.size)
+        assertNotSame(attempts.first(), attempts.last())
+    }
+
     @Test fun previousRoomRetryDoesNotConsumeNewInvitation() = runBlocking {
         val host = PeerTls.create()
         val oldRoom = PeerTls.create().pin
         val listener = PeerTls.create()
-        val server = ConnectionManager(host, null, "Host", null, System::nanoTime, port = 0)
+        val server = ConnectionManager(host, null, "Host", null, System::nanoTime, port = 0,
+            prepareSocket = { _, _ -> fail("Listening must use the system route") })
         val port = CompletableDeferred<Int>()
         val accepted = CompletableDeferred<String>()
         val job = launch(Dispatchers.IO) {
@@ -128,14 +170,68 @@ class PairTransportTest {
                 for (gap in listOf(450, 950, 3500)) {
                     val awake = now.addAndGet(gap * MS)
                     MessageCodec.write(output, Message.Ping(101))
-                    var reply = MessageCodec.read(input)
-                    while (reply == Message.Heartbeat) reply = MessageCodec.read(input)
-                    assertEquals(Message.Pong(101, awake, awake), reply)
+                    assertEquals(Message.Pong(101, awake, awake), readReply(input))
                 }
                 MessageCodec.write(output, Message.Leave)
                 withTimeout(5000) { job.join() }
             }
         } finally {
+            server.close()
+        }
+    }
+
+    @Test fun aSlowHandlerDoesNotBlockProbesOrReorderCommands() = exerciseSlowHandler(closeWhileBusy = false)
+
+    @Test fun closingTheTransportDiscardsQueuedCommands() = exerciseSlowHandler(closeWhileBusy = true)
+
+    private fun exerciseSlowHandler(closeWhileBusy: Boolean) = runBlocking {
+        val guest = PeerTls.create()
+        val server = ConnectionManager(PeerTls.create(), null, "Host", guest.pin, System::nanoTime, port = 0)
+        val port = CompletableDeferred<Int>()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val first = Message.Quality(10 * MS, 10, 2 * MS)
+        val received = mutableListOf<Message>()
+        val commands = (1L..64L).map { Message.Ack(it) }
+        val job = launch(Dispatchers.IO) {
+            server.run({ port.complete(it) }, { _, _, _ -> server.playing = true }, { msg, _ ->
+                received.add(msg)
+                if (msg == first) {
+                    entered.complete(Unit)
+                    release.await()
+                }
+            })
+        }
+        try {
+            val number = withTimeout(5000) { port.await() }
+            Socket(InetAddress.getLoopbackAddress(), number).use { client ->
+                client.soTimeout = 4500
+                val link = guest.open(client, false, null)
+                val input = DataInputStream(link.socket.inputStream)
+                val output = DataOutputStream(link.socket.outputStream)
+                MessageCodec.write(output, Message.Hello("Guest"))
+                assertTrue(MessageCodec.read(input) is Message.Hello)
+                MessageCodec.write(output, first)
+                withTimeout(5000) { entered.await() }
+                MessageCodec.write(output, commands.first())
+                MessageCodec.write(output, Message.Heartbeat)
+                MessageCodec.write(output, Message.Ping(77))
+                assertEquals(77L, (readReply(input) as Message.Pong).t1)
+                assertEquals(listOf(first), received)
+                if (closeWhileBusy) {
+                    // The Pong proves that the reader has queued the first command.
+                    server.close()
+                } else {
+                    for (msg in commands.drop(1)) MessageCodec.write(output, msg)
+                    MessageCodec.write(output, Message.Leave)
+                }
+                release.complete(Unit)
+                withTimeout(5000) { job.join() }
+                val expected = if (closeWhileBusy) listOf(first) else listOf(first) + commands + Message.Leave
+                assertEquals(expected, received)
+            }
+        } finally {
+            release.complete(Unit)
             server.close()
         }
     }

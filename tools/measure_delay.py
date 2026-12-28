@@ -18,6 +18,7 @@ SECONDS = 16
 FREQUENCIES = (1500, 2500)
 MIN_PAIRS = 6
 TONE_WINDOW_MS = 16
+MAX_DELAY_MS = 350
 
 
 def pulse(rate: int, frequency: int) -> array:
@@ -28,7 +29,7 @@ def pulse(rate: int, frequency: int) -> array:
                        for i in range(length)))
 
 
-def generate(path: Path) -> None:
+def reference_second() -> bytes:
     samples = array("h", [0]) * (RATE * 2)
     for channel, frequency in enumerate(FREQUENCIES):
         data = pulse(RATE, frequency)
@@ -36,14 +37,19 @@ def generate(path: Path) -> None:
         samples[start:start + 2 * len(data):2] = data
     if sys.byteorder != "little":
         samples.byteswap()
+    return samples.tobytes()
+
+
+def generate(path: Path) -> None:
+    data = reference_second()
     # Do not silently overwrite an existing recording.
     with path.open("xb") as target, wave.open(target, "wb") as output:
         output.setparams((2, 2, RATE, 0, "NONE", "not compressed"))
         for _ in range(SECONDS):
-            output.writeframes(samples.tobytes())
+            output.writeframes(data)
 
 
-def read(path: Path) -> tuple[array, int]:
+def read(path: Path, *, reject_source: bool = False) -> tuple[array, int]:
     with wave.open(str(path), "rb") as source:
         rate, frames = source.getframerate(), source.getnframes()
         channels = source.getnchannels()
@@ -52,7 +58,12 @@ def read(path: Path) -> tuple[array, int]:
             raise ValueError("Нужен PCM WAV 16 бит, моно или стерео, 16, 32, 44,1 или 48 кГц.")
         if not 6 * rate <= frames <= 60 * rate:
             raise ValueError("Запишите от 6 до 60 секунд с проверочными импульсами.")
-        data = array("h", source.readframes(frames))
+        raw = source.readframes(frames)
+        # A file manager may have changed the header or added metadata.
+        if (reject_source and channels == 2 and rate == RATE and frames == SECONDS * RATE
+                and raw == reference_second() * SECONDS):
+            raise ValueError("Это исходный сигнал. Выберите запись обоих динамиков с отдельного диктофона.")
+        data = array("h", raw)
         if sys.byteorder != "little":
             data.byteswap()
         if len(data) != frames * channels:
@@ -102,6 +113,14 @@ def markers(samples: array, rate: int, frequency: int) -> tuple[list[float], flo
     # Even regular noise bursts can excite both bands. A real pulse sustains
     # its phase through the middle 16 ms, preserving the narrow-band amplitude.
     sustained = detector(TONE_WINDOW_MS)
+    def first_run(lo: int, hi: int, edge: float) -> int:
+        run = 0
+        for ms in range(max(0, lo), hi + 1):
+            run = run + 1 if levels[ms] >= edge else 0
+            if run == 4:
+                return ms - 3
+        return -1
+
     events = []
     for group in groups:
         if len(group) < 10 or not 12 <= group[-1] - group[0] <= 65:
@@ -109,8 +128,16 @@ def markers(samples: array, rate: int, frequency: int) -> tuple[list[float], flo
         start = group[0] + 3
         middle = levels[start:start + TONE_WINDOW_MS - 1]
         rms = math.sqrt(sum(x*x for x in middle) / len(middle))
-        if sustained(start) >= max(threshold, .7 * rms):
-            events.append(float(group[0]))
+        if sustained(start) < max(threshold, .7 * rms):
+            continue
+        # A louder marker in the other band can cause a short transient.
+        # Locate a sustained edge relative to the level of this pulse.
+        edge = max(threshold, .6 * rms)
+        onset = first_run(group[0], group[-1], edge)
+        # A sustained edge half to one pulse earlier (24 ms + 4 ms tolerance)
+        # can indicate a reflected tail rather than the direct signal.
+        if onset >= 0 and first_run(onset - 28, onset - 12, edge) < 0:
+            events.append(float(onset))
     # Only keep repeated markers about a second apart.
     times = set(events)
     return [t for t in events if any(t + dt in times or t - dt in times
@@ -124,15 +151,22 @@ def estimate(samples: array, rate: int) -> dict:
         raise ValueError("Слишком разная громкость двух маркеров. Выровняйте её и повторите тест.")
     pairs = []
     for t in left:
-        hits = [u for u in right if abs(t-u) <= 350]
-        if len(hits) == 1 and sum(abs(v-hits[0]) <= 350 for v in left) == 1:
+        hits = [u for u in right if abs(t-u) <= MAX_DELAY_MS]
+        if len(hits) == 1 and sum(abs(v-hits[0]) <= MAX_DELAY_MS for v in left) == 1:
             pairs.append(hits[0]-t)
     if len(pairs) < MIN_PAIRS:
         raise ValueError("Нужно хотя бы шесть пар импульсов. Проверьте каналы и запишите все 16 секунд в тишине.")
+    # For a full recording, a large lag can pair a pulse with the next second.
+    # Reject an unmatched lead on one side and an unmatched tail on the other.
+    first = right[0] - left[0]
+    last = right[-1] - left[-1]
+    if first * last > 0 and min(abs(first), abs(last)) > MAX_DELAY_MS:
+        raise ValueError("Начало и конец сигналов не совпадают. Сбросьте сдвиги и запишите весь тест без Bluetooth.")
     delay = statistics.median(pairs)
     mad = statistics.median(abs(x-delay) for x in pairs)
     consistent = sum(abs(x-delay) <= 15 for x in pairs)
-    if mad > 8 or consistent < max(MIN_PAIRS, len(pairs) * .8):
+    # Include pulses whose counterpart stopped following the 1 Hz rhythm.
+    if mad > 8 or consistent < max(MIN_PAIRS, max(len(left), len(right)) * .8):
         raise ValueError("Задержка нестабильна. Запишите ещё один проход без постороннего звука.")
     return {"right_minus_left_ms": delay, "median_deviation_ms": mad, "pulses": len(pairs)}
 
@@ -147,7 +181,7 @@ def main() -> None:
         generate(args.make)
         print("Готов тест на 16 секунд. Выберите левый канал на первом телефоне, правый на втором.")
         return
-    result = estimate(*read(args.read))
+    result = estimate(*read(args.read, reject_source=True))
     d = result["right_minus_left_ms"]
     print(f"Пар импульсов — {result['pulses']}. Правый минус левый — {d:+.1f} мс.")
     print(f"Медианное отклонение — {result['median_deviation_ms']:.1f} мс. Шаг оценки — около 1 мс.")
