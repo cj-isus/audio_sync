@@ -122,24 +122,30 @@ function installCalibration() {
     }
     inputs.forEach(el => el.removeAttribute("aria-invalid"));
     const limit = next.kind === "limit";
+    const small = next.kind === "small";
+    const basis = get("basis");
+    basis.hidden = small;
+    basis.textContent = trims.some(value => value !== 0) ?
+      "Сдвиги при записи на первом и втором телефонах — " + unit(trims[0]) + " и " + unit(trims[1]) + "." :
+      "Расчёт для двух нулевых сдвигов. Если сдвиг уже был задан, откройте «Сдвиг уже меняли?», укажите оба значения и нажмите «Пересчитать».";
     get("answer").hidden = false;
-    get("values").hidden = limit;
+    get("values").hidden = limit || small;
     get("adjust").textContent = limit ? "Не хватает диапазона" :
-      next.kind === "small" ? "Оставьте текущие сдвиги" : "Выставьте в плеерах";
+      small ? "Оставьте текущие сдвиги" : "Выставьте в плеерах";
     const tip = get("tip");
     if (limit) {
       tip.textContent = "Проверьте, как выбраны каналы. Сбросьте сдвиги на обоих телефонах, отключите Bluetooth и сделайте новую запись.";
+    } else if (small) {
+      tip.textContent = "Разница мала для этой записи. Проверьте на слух, что каждый телефон играет только свой канал.";
     } else {
       get("outL").textContent = unit(next.first);
       get("outR").textContent = unit(next.second);
-      tip.textContent = next.kind === "small" ?
-        "Разница мала для этой записи. Проверьте на слух, что каждый телефон играет только свой канал." :
-        "Это итоговые значения в разделе «Настроить звук». Запишите ещё один проход после изменения сдвига.";
+      tip.textContent = "Задайте эти значения в разделе «Настроить звук» и запишите ещё один проход с ними.";
     }
     if (announce) {
       get("settings").open = false;
       get("adjust").focus();
-      status.textContent = limit ? get("adjust").textContent :
+      status.textContent = limit || small ? get("adjust").textContent :
         "Для первого телефона " + unit(next.first) + ", для второго " + unit(next.second) + ".";
     }
   }

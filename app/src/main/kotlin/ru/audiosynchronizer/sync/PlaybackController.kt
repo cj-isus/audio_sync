@@ -92,11 +92,11 @@ class PlaybackController(
     private fun prepare(id: Long) {
         val audio = source ?: return
         stopAudio()
+        update { it.copy(phase = Phase.PRIMING, stats = AudioStats(), notice = null) }
         if (!focus.request()) {
             problem(Fault.FOCUS)
             return
         }
-        update { it.copy(phase = Phase.PRIMING, stats = AudioStats(), notice = null) }
         guard = scope.launch {
             delay(10_000)
             if (current.phase == Phase.PRIMING) problem(Fault.OUTPUT)
@@ -223,17 +223,15 @@ class PlaybackController(
     private fun startTicker(handle: AudioEngine) {
         tick?.cancel()
         tick = scope.launch {
-            var lastCallbacks = 0L
-            var lastSeen = link.localTimeNs()
+            val watchdog = OutputWatchdog()
             while (isActive && device === handle) {
-                val stats = withContext(Dispatchers.IO) { handle.stats() }
-                if (device !== handle) break
-                if (stats.callbacks != lastCallbacks) {
-                    lastCallbacks = stats.callbacks
-                    lastSeen = link.localTimeNs()
+                val stats = withContext(Dispatchers.IO) {
+                    handle.stats().also { watchdog.observe(it, link.localTimeNs()) }
                 }
-                if (stats.lost || link.localTimeNs() - lastSeen > 2 * SECOND) {
-                    problem(Fault.OUTPUT)
+                if (!isActive || device !== handle) break
+                val failure = watchdog.failure(link.localTimeNs())
+                if (failure != null) {
+                    problem(Fault.OUTPUT, failure)
                     break
                 }
                 val t = timeline.timeline
@@ -303,12 +301,17 @@ class PlaybackController(
         else -> Phase.PAUSED
     }
 
-    private fun problem(fault: Fault) {
+    internal fun problem(fault: Fault, failure: OutputWatchdog.Failure? = null) {
         if (link.online) link.send(Problem(fault))
-        pause(tellPeer = false)
-        stopAudio()
-        notice(if (fault == Fault.FOCUS) "Не удалось получить аудиофокус. Завершите звонок или другое воспроизведение."
-            else "Аудиовыход недоступен. Проверьте динамик или наушники и повторите.")
+        // The host owns the timeline even when either side loses its speaker.
+        // The listener sends only Problem and then accepts the host's paused anchor.
+        if (current.playing) pause(tellPeer = host) else stopAudio()
+        notice(when {
+            fault == Fault.FOCUS -> "Не удалось получить аудиофокус. Завершите звонок или другое воспроизведение."
+            failure == OutputWatchdog.Failure.STALLED -> "Аудиовыход не отвечает. Проверьте динамик или наушники и повторите."
+            failure == OutputWatchdog.Failure.DISCONNECTED -> "Аудиовыход отключён. Выберите динамик или наушники и повторите."
+            else -> "Аудиовыход недоступен. Проверьте динамик или наушники и повторите."
+        })
     }
 
     private fun stopAudio() {

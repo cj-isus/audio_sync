@@ -115,6 +115,70 @@ class PairTest {
         event("PARTIAL offset=${session.lastResumeBytes} total=${track.meta.bytes}")
     }
 
+    // Exercise the controller's failure path on a live pair without changing the
+    // device's audio route or system settings.
+    private fun outputFailures(host: Boolean) {
+        val connection = requireNotNull(session.link.connection)
+        val track = requireNotNull(session.player.source)
+        var fromNs = state.positionNs
+
+        fun resume(label: String) {
+            if (host) ui { session.player.play() }
+            await("$label playback") {
+                val s = state
+                // The start anchor repeats the host's pause position on both devices.
+                if (s.phase == Phase.COUNTDOWN) assertEquals(fromNs, s.positionNs)
+                s.phase == Phase.PLAYING && s.positionNs > fromNs + 400 * MS && s.stats.signalFrames > 100
+            }
+            assertNull(state.notice)
+            assertSame(connection, session.link.connection)
+            assertSame(track, session.player.source)
+        }
+
+        resume("output check")
+        for (faultOnHost in listOf(false, true)) {
+            val label = if (faultOnHost) "OUTPUT_HOST" else "OUTPUT_GUEST"
+            var injected = false
+            if (host == faultOnHost) {
+                // Allow the remote test to observe real playout before stopping this side.
+                await("$label active") { state.phase == Phase.PLAYING && state.positionNs >= fromNs + 2300 * MS }
+                ui {
+                    if (state.phase == Phase.PLAYING && state.stats.signalFrames > 100 &&
+                        session.link.online && session.link.connection === connection) {
+                        session.player.problem(Fault.OUTPUT)
+                        injected = true
+                    }
+                }
+                assertTrue("Output failure requires active playback", injected)
+            }
+            await("$label pause") { state.phase == Phase.PAUSED && state.notice != null }
+            // The listener may pause locally first. Let the authoritative anchor arrive
+            // and check the position remains fixed until the host explicitly plays.
+            SystemClock.sleep(900)
+            val paused = state
+            assertEquals(Phase.PAUSED, paused.phase)
+            assertTrue(paused.positionNs > fromNs && paused.canPlay && session.link.online)
+            assertSame(connection, session.link.connection)
+            assertSame(track, session.player.source)
+            fromNs = paused.positionNs
+            event("${label}_PAUSED pos=${fromNs / MS} posNs=$fromNs injected=${if (injected) 1 else 0}")
+            SystemClock.sleep(if (host) 1600L else 300L)
+            assertEquals(Phase.PAUSED, state.phase)
+            assertEquals(fromNs, state.positionNs)
+            resume(label)
+            report("${label}_RESUMED")
+        }
+        // Return to the paused state expected by the existing 11-second seek.
+        if (host) {
+            await("manual restart after host failure") {
+                state.phase == Phase.PLAYING && state.positionNs >= fromNs + 2300 * MS
+            }
+            ui { session.player.pause() }
+        }
+        await("pause after output checks") { state.phase == Phase.PAUSED && state.notice == null }
+        assertSame(connection, session.link.connection)
+    }
+
     @Before fun init() {
         Assume.assumeTrue(args.getString("pair") == "1")
         events.writeText("")
@@ -176,6 +240,7 @@ class PairTest {
         report("PAUSED")
         // Leave the authoritative pause visible while the remote observes its reply.
         SystemClock.sleep(1900)
+        if (interruptTransfer) outputFailures(host = true)
         ui { session.player.seek(11 * SECOND) }
         SystemClock.sleep(1600)
         ui { session.player.play() }
@@ -252,6 +317,7 @@ class PairTest {
         SystemClock.sleep(750)
         assertEquals(Phase.PAUSED, state.phase)
         report("PAUSED")
+        if (interruptTransfer) outputFailures(host = false)
         await("seek") { state.positionNs == 11 * SECOND }
         report("SEEK")
         await("resumed") { state.phase == Phase.PLAYING && state.positionNs >= 13 * SECOND && state.stats.signalFrames > 0 }

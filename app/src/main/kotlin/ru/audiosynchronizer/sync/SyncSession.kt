@@ -453,8 +453,10 @@ class SyncSession(private val app: Context) : LinkEvents {
                             else "Передача прервалась. Попробуйте отправить трек снова.") }
                     }
                     Fault.FOCUS, Fault.OUTPUT -> {
-                        player.pause(tellPeer = false)
-                        player.notice("Другой телефон не смог воспроизвести звук. Проверьте динамик и повторите.")
+                        player.pause(tellPeer = host)
+                        player.notice(if (packet.reason == Fault.FOCUS)
+                            "На другом телефоне звук занят. Завершите звонок или другое воспроизведение."
+                        else "Другой телефон не смог воспроизвести звук. Проверьте динамик и повторите.")
                     }
                 }
             }

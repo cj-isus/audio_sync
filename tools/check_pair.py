@@ -108,7 +108,7 @@ def main() -> int:
     parser.add_argument("--listener")
     parser.add_argument("--address", help="IPv4 первого телефона, если у него несколько интерфейсов")
     parser.add_argument("--interrupt-transfer", action="store_true",
-                        help="Дополнительно прервать передачу тестового файла три раза и проверить докачку")
+                        help="Проверить докачку после трёх разрывов и общую паузу при отказе аудиовыхода")
     parser.add_argument("--app", type=Path, default=ROOT/"audio-debug.apk")
     parser.add_argument("--tests", type=Path, default=ROOT/"audio-tests.apk")
     parser.add_argument("--results", type=Path, default=ROOT/"results")
@@ -167,6 +167,17 @@ def main() -> int:
                 raise RuntimeError("Не подтверждена докачка после трёх разрывов соединения.")
             if any(not row.get("TAIL", {}).get("signal") for row in data):
                 raise RuntimeError("Нет сигнала после перемотки с конца записи.")
+            for role, expected in (("GUEST", [0, 1]), ("HOST", [1, 0])):
+                pauses = [row.get(f"OUTPUT_{role}_PAUSED", {}) for row in data]
+                positions = [event.get("posNs", 0) for event in pauses]
+                if (positions[0] <= 0 or positions[0] != positions[1] or
+                        [event.get("injected") for event in pauses] != expected):
+                    raise RuntimeError(f"Нет общей паузы после отказа аудиовыхода ({role}).")
+                for row, pause in zip(data, pauses):
+                    resumed = row.get(f"OUTPUT_{role}_RESUMED", {})
+                    if (resumed.get("signal", 0) <= 100 or
+                            resumed.get("pos", 0) <= pause.get("pos", 0)):
+                        raise RuntimeError(f"Нет сигнала после повтора при отказе аудиовыхода ({role}).")
         if any("PASS" not in row or not row.get("HASH") for row in data) or data[0]["HASH"] != data[1]["HASH"]:
             raise RuntimeError("Недостаточно данных или разные контрольные суммы.")
         if "CANCELLED" not in data[0] or any(not row.get("REPLAY",{}).get("signal") for row in data):
