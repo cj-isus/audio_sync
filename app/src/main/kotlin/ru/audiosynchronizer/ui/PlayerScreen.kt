@@ -24,10 +24,12 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -71,7 +73,9 @@ fun PlayerScreen(session: SyncSession, role: Role, player: PlayerState, peer: Pe
         Role.HOST -> "Первый телефон"
         else -> "Второй телефон"
     }
-    Page {
+    val window = LocalWindowInfo.current.containerSize
+    val wide = window.width > window.height && with(LocalDensity.current) { window.width.toDp() >= 600.dp }
+    Page(maxWidth = if (wide) 840.dp else 540.dp) {
         TopBar(label,back) {
             IconButton(onClick=tune,modifier=Modifier.semantics { contentDescription="Настроить звук" }) {
                 Symbol(Mark.TUNE,tint)
@@ -124,7 +128,7 @@ fun PlayerScreen(session: SyncSession, role: Role, player: PlayerState, peer: Pe
                 }
             }
             else -> {
-                PlayerCard(control,player,guest,tint)
+                PlayerCard(control,player,guest,tint,wide)
                 if (player.retrySend && !guest) Action("Отправить снова", Mark.AGAIN,Amber) { session.offer() }
                 if (!guest) {
                     TrackActions(player.track, tint, paired, choose) { session.prepare(null) }
@@ -185,8 +189,9 @@ private fun TrackActions(track: Track, tint: Color, paired: Boolean, choose: () 
 }
 
 @Composable
-private fun ColumnScope.Dial(fraction: Float, beat: Float, tint: Color, countdown: Long?, live: Boolean) {
-    Box(Modifier.align(Alignment.CenterHorizontally).size(154.dp),contentAlignment=Alignment.Center) {
+private fun ColumnScope.Dial(fraction: Float, beat: Float, tint: Color, countdown: Long?, live: Boolean,
+                             diameter: Dp = 154.dp) {
+    Box(Modifier.align(Alignment.CenterHorizontally).size(diameter),contentAlignment=Alignment.Center) {
         Canvas(Modifier.fillMaxSize()) {
             val r = size.minDimension / 2
             val rim = r * .93f
@@ -207,7 +212,7 @@ private fun ColumnScope.Dial(fraction: Float, beat: Float, tint: Color, countdow
 }
 
 @Composable
-private fun PlayerCard(control: PlaybackController, s: PlayerState, guest: Boolean, tint: Color) {
+private fun PlayerCard(control: PlaybackController, s: PlayerState, guest: Boolean, tint: Color, wide: Boolean) {
     val track = s.track ?: return
     val label = when (s.phase) {
         Phase.PRIMING -> "Готовим динамики"
@@ -225,15 +230,17 @@ private fun PlayerCard(control: PlaybackController, s: PlayerState, guest: Boole
     val demo = track.title == CheckSignal.TITLE
     val beat = if (!live) 0f else if (demo) (1f - (s.positionNs % SECOND) / 370000000f).coerceAtLeast(0f)
         else s.peaks.getOrNull((fraction*s.peaks.size).toInt()) ?: 0f
-    Sheet {
-        Box(Modifier.align(Alignment.CenterHorizontally)) { Status(label,tint,s.phase==Phase.PRIMING) }
-        Dial(fraction,beat,tint,s.countdownNs,live)
+
+    @Composable fun TrackInfo() {
         Column(Modifier.fillMaxWidth(),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(4.dp)) {
             Text(track.title,color=Paper,textAlign=TextAlign.Center,maxLines=2,overflow=TextOverflow.Ellipsis,
                 fontWeight=FontWeight.Bold,fontSize=21.sp,lineHeight=25.sp)
             val hz = if (track.rate % 1000 == 0) (track.rate/1000).toString() else String.format(Locale.forLanguageTag("ru"),"%.1f",track.rate/1000.0)
             Text((if (track.channels==1) "Моно" else "Стерео") + "  ·  $hz кГц",color=Muted,fontSize=14.sp)
         }
+    }
+
+    @Composable fun Timeline() {
         Column {
             Box(Modifier.fillMaxWidth().height(48.dp),contentAlignment=Alignment.Center) {
                 Canvas(Modifier.fillMaxWidth().height(36.dp).padding(horizontal=10.dp)) {
@@ -250,7 +257,7 @@ private fun PlayerCard(control: PlaybackController, s: PlayerState, guest: Boole
                 }
                 if (!guest && !s.retrySend) Slider(value=fraction,onValueChange={drag=it},
                     onValueChangeFinished={drag?.let { control.seek((it.toDouble()*s.durationNs).roundToLong()) };drag=null},
-                    modifier=Modifier.fillMaxWidth().semantics {
+                    modifier=Modifier.fillMaxSize().semantics {
                         contentDescription="Позиция трека"
                         stateDescription="$elapsed из $duration"
                     },
@@ -263,6 +270,9 @@ private fun PlayerCard(control: PlaybackController, s: PlayerState, guest: Boole
                 Text(duration,color=Muted,fontSize=13.sp)
             }
         }
+    }
+
+    @Composable fun Controls() {
         if (!s.retrySend && (!guest || s.playing)) {
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceEvenly,verticalAlignment=Alignment.CenterVertically) {
                 if (!guest) Skip(-10, s.phase!=Phase.PRIMING) { control.seek(s.positionNs - 10*SECOND) }
@@ -275,6 +285,33 @@ private fun PlayerCard(control: PlaybackController, s: PlayerState, guest: Boole
                 }
                 if (!guest) Skip(10, s.phase!=Phase.PRIMING) { control.seek(s.positionNs + 10*SECOND) }
             }
+        }
+    }
+
+    Sheet {
+        if (wide) {
+            val density = LocalDensity.current
+            val window = LocalWindowInfo.current.containerSize
+            val tall = with(density) { window.height.toDp() >= 420.dp } && density.fontScale <= 1.25f
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = if (tall) Alignment.CenterVertically else Alignment.Top) {
+                Column(Modifier.weight(.42f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TrackInfo()
+                    Dial(fraction, beat, tint, s.countdownNs, live, if (tall) 140.dp else 104.dp)
+                }
+                Column(Modifier.weight(.58f), horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Status(label, tint, s.phase == Phase.PRIMING)
+                    Controls()
+                    Timeline()
+                }
+            }
+        } else {
+            Box(Modifier.align(Alignment.CenterHorizontally)) { Status(label,tint,s.phase==Phase.PRIMING) }
+            Dial(fraction,beat,tint,s.countdownNs,live)
+            TrackInfo()
+            Timeline()
+            Controls()
         }
     }
 }
@@ -332,7 +369,7 @@ fun TuningPage(session: SyncSession, role: Role, state: PlayerState, peer: PeerS
                     preview?.let { player.configure(delayMs=it) }
                     preview=null
                 },
-                valueRange=-MAX_TRIM_MS.toFloat()..MAX_TRIM_MS.toFloat(),modifier=Modifier.semantics {
+                valueRange=-MAX_TRIM_MS.toFloat()..MAX_TRIM_MS.toFloat(),modifier=Modifier.heightIn(min=48.dp).semantics {
                     contentDescription="Сдвиг звука в миллисекундах"
                     stateDescription=when {
                         delay < 0 -> "${-delay} мс раньше"

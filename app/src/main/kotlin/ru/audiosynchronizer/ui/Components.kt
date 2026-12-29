@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ru.audiosynchronizer.ui.theme.*
@@ -108,10 +109,10 @@ fun Symbol(mark: Mark, tint: Color, modifier: Modifier = Modifier.size(24.dp)) {
 }
 
 @Composable
-fun Page(content: @Composable ColumnScope.() -> Unit) {
+fun Page(maxWidth: Dp = 540.dp, content: @Composable ColumnScope.() -> Unit) {
     Box(Modifier.fillMaxSize().background(Ink).safeDrawingPadding().imePadding(), Alignment.TopCenter) {
         Column(
-            Modifier.widthIn(max = 540.dp).fillMaxWidth().verticalScroll(rememberScrollState())
+            Modifier.widthIn(max = maxWidth).fillMaxWidth().verticalScroll(rememberScrollState())
                 .padding(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
             content = content

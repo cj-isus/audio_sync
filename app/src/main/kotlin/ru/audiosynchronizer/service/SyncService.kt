@@ -25,7 +25,7 @@ class SyncService : Service() {
     private val session by lazy { (application as App).session }
     private lateinit var locks: WakeLockManager
     private lateinit var notifications: SyncNotification
-    private lateinit var media: MediaSession
+    private var media: MediaSession? = null
     private var last: NotificationState? = null
     private var lastPosition = -1L
     private var lastUpdate = 0L
@@ -40,13 +40,6 @@ class SyncService : Service() {
         super.onCreate()
         locks = WakeLockManager(this)
         notifications = SyncNotification(this)
-        media = MediaSession(this, "AudioSynchronizer")
-        media.setCallback(object : MediaSession.Callback() {
-            override fun onPlay() { if (current) session.player.play() }
-            override fun onPause() { if (current) session.player.pause() }
-            override fun onStop() = endFromControls()
-            override fun onSeekTo(pos: Long) { if (current) session.player.seek(pos * MS) }
-        })
         scope.launch {
             // Read the live values on the main thread. A queued emission can
             // belong to an earlier session that has already been replaced.
@@ -71,6 +64,31 @@ class SyncService : Service() {
         }
     }
 
+    // Android can reuse one Service instance for a queued restart. A controller
+    // holds the MediaSession token, even while the old session is inactive.
+    private fun mediaForSession(): MediaSession {
+        media?.let { return it }
+        val owner = serviceId
+        val channel = MediaSession(this, "AudioSynchronizer")
+        media = channel
+        channel.setCallback(object : MediaSession.Callback() {
+            private val active get() = media === channel && serviceId == owner && current
+
+            override fun onPlay() { if (active) session.player.play() }
+            override fun onPause() { if (active) session.player.pause() }
+            override fun onStop() { if (active) endFromControls() }
+            override fun onSeekTo(pos: Long) { if (active) session.player.seek(pos * MS) }
+        })
+        return channel
+    }
+
+    private fun releaseMedia() {
+        val old = media ?: return
+        media = null
+        old.setCallback(null)
+        old.release()
+    }
+
     private fun finishRequest() {
         if (lastStartId == 0) return
         // A newer start may already be in Android's queue. Never stop that one.
@@ -78,7 +96,7 @@ class SyncService : Service() {
         lastStartId = 0
         serviceId = 0L
         notifications.revokeControls()
-        media.isActive = false
+        releaseMedia()
         locks.update(false)
     }
 
@@ -108,11 +126,12 @@ class SyncService : Service() {
         val playerVisible = state.track != null && !state.working
         if (last != view) {
             val shown = promote(role == Role.SOLO, state.playing) {
-                notifications.build(view, media.sessionToken, serviceId)
+                notifications.build(view, mediaForSession().sessionToken, serviceId)
             }
             if (!shown) return
-            media.isActive = playerVisible && !view.recovering
-            media.setMetadata(MediaMetadata.Builder()
+            val channel = media ?: return
+            channel.isActive = playerVisible && !view.recovering
+            channel.setMetadata(MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, view.title)
                 .putString(MediaMetadata.METADATA_KEY_ARTIST, "Аудиосинхронизатор")
                 .putLong(MediaMetadata.METADATA_KEY_DURATION, state.durationNs / MS).build())
@@ -129,7 +148,7 @@ class SyncService : Service() {
             // A network status update can trigger render between two audio ticks.
             // Publish the time that belongs to this position, not the repaint time.
             val sampledAt = if (playing && state.sampledAtNs > 0) state.sampledAtNs / MS else now
-            media.setPlaybackState(PlaybackState.Builder().setActions(actions)
+            media?.setPlaybackState(PlaybackState.Builder().setActions(actions)
                 .setState(if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
                     position, if (playing) 1f else 0f, sampledAt).build())
             lastPosition = position
@@ -148,6 +167,7 @@ class SyncService : Service() {
         lastStartId = startId
         val request = intent?.getLongExtra(SERVICE_ID, 0L) ?: 0L
         if (intent?.action == START) {
+            if (serviceId != request) releaseMedia()
             serviceId = request
             lastActive = SystemClock.elapsedRealtime()
             last = null
@@ -175,7 +195,7 @@ class SyncService : Service() {
         scope.cancel()
         locks.update(false)
         notifications.revokeControls()
-        media.release()
+        releaseMedia()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
