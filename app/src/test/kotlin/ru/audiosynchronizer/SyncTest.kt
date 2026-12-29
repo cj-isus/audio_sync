@@ -12,6 +12,33 @@ class SyncTest {
     private val clock = ClockSynchronizer()
     private val sampleTrack = Track("Проверка", 48_000, 2, 192_000, "a".repeat(64))
 
+    @Test fun documentFromAnotherSessionIsNeverAcceptedByTheNextHost() {
+        val state = PlayerState()
+        assertNotNull(state.selectionError(71, 72, Role.HOST, online = true))
+        assertNotNull(state.selectionError(71, 72, Role.SOLO, online = false))
+        assertNotNull(state.selectionError(0, 0, Role.HOST, online = true))
+        assertNotNull(state.selectionError(0, 72, Role.SOLO, online = false))
+        assertNotNull(state.selectionError(71, 71, Role.LISTENER, online = true))
+        assertNotNull(state.selectionError(71, 0, Role.HOME, online = false))
+    }
+
+    @Test fun sameSessionPickerAllowsSoloOrConnectedHostAfterRotation() {
+        val oldTrack = PlayerState(Phase.PAUSED, sampleTrack)
+        assertNull(oldTrack.selectionError(73, 73, Role.SOLO, online = false))
+        assertNull(oldTrack.selectionError(73, 73, Role.HOST, online = true))
+        assertNull(PlayerState().selectionError(73, 73, Role.HOST, online = true))
+    }
+
+    @Test fun documentResultDuringRecoveryOrTransferExplainsHowToRetry() {
+        val state = PlayerState(Phase.PAUSED, sampleTrack)
+        val offline = state.selectionError(74, 74, Role.HOST, online = false)
+        assertTrue(offline.orEmpty().contains("выберите файл заново"))
+        for (phase in listOf(Phase.DECODING, Phase.SENDING, Phase.CLEARING, Phase.RECEIVING)) {
+            val busy = state.copy(phase = phase).selectionError(74, 74, Role.HOST, online = true)
+            assertTrue(busy.orEmpty().contains("выберите файл заново"))
+        }
+    }
+
     @Test fun listenerPauseKeepsPositionAndSettingsWithoutAddingAnError() {
         val state = PlayerState(Phase.PLAYING, sampleTrack, delayMs = -32, output = Output.LEFT)
         val paused = state.stoppedAt(274 * MS, byListener = true)

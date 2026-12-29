@@ -26,6 +26,15 @@ data class PlayerState(
     val canPlay get() = track != null && !working && !playing && !retrySend
     val durationNs get() = track?.durationNs ?: 0L
 
+    internal fun selectionError(owner: Long, active: Long, role: Role, online: Boolean): String? = when {
+        owner == 0L || owner != active || (role != Role.HOST && role != Role.SOLO) ->
+            "Прежний сеанс завершён. Откройте нужный плеер и выберите файл заново."
+        role == Role.HOST && !online ->
+            "Связь с другим телефоном прервалась. Когда пара подключится, выберите файл заново."
+        working -> "Дождитесь окончания подготовки текущей записи и выберите файл заново."
+        else -> null
+    }
+
     internal fun preparingOutput() = copy(
         phase = Phase.PRIMING, stats = AudioStats(), notice = null, pausedByListener = false
     )

@@ -56,18 +56,11 @@ private fun delayText(value: Int) = if (value > 0) "+$value мс" else "$value �
 
 @Composable
 fun PlayerScreen(session: SyncSession, role: Role, player: PlayerState, peer: PeerState,
-                 back: () -> Unit, tune: () -> Unit) {
+                 back: () -> Unit, choose: () -> Unit, tune: () -> Unit) {
     val control = session.player
     val guest = role == Role.LISTENER
     val paired = role != Role.SOLO
     val tint = if (role == Role.HOST) Amber else Mint
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) session.prepare(uri)
-    }
-    val choose: () -> Unit = {
-        runCatching { picker.launch(arrayOf("audio/*", "application/ogg", "audio/x-wav")) }
-            .onFailure { control.notice("Не удалось открыть приложение «Файлы». Проверьте настройки телефона.") }
-    }
     val label = when (role) {
         Role.SOLO -> "Мой плеер"
         Role.HOST -> "Первый телефон"

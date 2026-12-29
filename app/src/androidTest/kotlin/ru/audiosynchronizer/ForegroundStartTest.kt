@@ -81,16 +81,23 @@ class ForegroundStartTest {
             awaitService(false)
             ui {
                 session.open(Role.LISTENER)
+                val search = session.searchId
+                assertNotEquals(0L, search)
+                assertEquals(0L, session.serviceId.value)
                 // Return before RoomLink's queued connection job can open a socket.
                 session.join(Endpoint("169.254.1.1"))
                 assertEquals(LinkStep.CONNECTING, session.link.status.value.step)
+                assertEquals(0L, session.searchId)
                 session.backToSearch()
+                assertNotEquals(0L, session.searchId)
+                assertNotEquals(search, session.searchId)
             }
             awaitService(false)
             ui {
                 assertEquals(Role.LISTENER, session.role.value)
                 assertEquals(LinkStep.SEARCH, session.link.status.value.step)
                 session.leave()
+                assertEquals(0L, session.searchId)
                 openHost()
                 val cancelled = session.serviceId.value
                 session.leave()

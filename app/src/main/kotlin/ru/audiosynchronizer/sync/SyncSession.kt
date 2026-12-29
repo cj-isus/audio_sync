@@ -23,8 +23,11 @@ class SyncSession(private val app: Context) : LinkEvents {
     private val scope = MainScope()
     private val currentRole = MutableStateFlow(Role.HOME)
     val role = currentRole.asStateFlow()
-    // Owned by the main thread. Searching without a selected peer needs no service.
-    private var nextServiceId = android.os.SystemClock.elapsedRealtimeNanos()
+    // A search has no service, but needs a distinct owner for Android permission results.
+    // Only the main thread advances this sequence. Rotating the screen keeps the same id.
+    private var operationId = android.os.SystemClock.elapsedRealtimeNanos()
+    internal val searchId: Long get() = if (role.value == Role.LISTENER &&
+        link.status.value.step == LinkStep.SEARCH) operationId else 0L
     private val requestedService = MutableStateFlow(0L)
     internal val serviceId = requestedService.asStateFlow()
     val discovery = DiscoveryManager(app)
@@ -62,15 +65,20 @@ class SyncSession(private val app: Context) : LinkEvents {
         currentRole.value = value
         when (value) {
             Role.HOST -> if (startService()) link.start()
-            Role.LISTENER -> link.search()
+            Role.LISTENER -> beginSearch()
             Role.SOLO -> if (startService()) prepare(null)
             Role.HOME -> Unit
         }
     }
 
+    private fun beginSearch() {
+        operationId++
+        link.search()
+    }
+
     private fun startService(): Boolean {
         return try {
-            val id = ++nextServiceId
+            val id = ++operationId
             SyncService.start(app, id, role.value == Role.SOLO)
             requestedService.value = id
             true
@@ -90,7 +98,7 @@ class SyncSession(private val app: Context) : LinkEvents {
         requestedService.value = 0L
         cancelTransfers()
         player.clear()
-        link.search()
+        beginSearch()
     }
 
     fun leave(message: String? = null) {
@@ -129,6 +137,14 @@ class SyncSession(private val app: Context) : LinkEvents {
     }
 
     override fun endedByOther() = leave("На другом телефоне завершили сеанс.")
+
+    // The foreground service id survives a rotation and reconnect, but changes
+    // with the actual player session. Never save or queue an unclaimed URI.
+    internal fun prepareSelection(owner: Long, uri: Uri): String? {
+        val error = player.current.selectionError(owner, serviceId.value, role.value, link.online)
+        if (error == null) prepare(uri)
+        return error
+    }
 
     fun prepare(uri: Uri?) {
         if (role.value != Role.SOLO && !(host && link.online)) return

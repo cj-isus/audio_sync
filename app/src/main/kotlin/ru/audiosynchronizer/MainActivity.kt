@@ -4,8 +4,10 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -29,10 +31,31 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun MainApp(session: SyncSession) {
     val role by session.role.collectAsStateWithLifecycle()
+    val sessionId by session.serviceId.collectAsStateWithLifecycle()
     val peer by session.link.status.collectAsStateWithLifecycle()
     val player by session.player.status.collectAsStateWithLifecycle()
     var page by rememberSaveable { mutableStateOf("") }
     var leave by rememberSaveable { mutableStateOf(false) }
+    // Android can recreate this activity while Files is on top and the other
+    // phone can leave meanwhile. Consume the result even on the home screen.
+    var pickerOwner by rememberSaveable { mutableLongStateOf(0L) }
+    var pickerError by rememberSaveable { mutableStateOf<String?>(null) }
+    val picker = rememberLauncherForActivityResult(remember { ActivityResultContracts.OpenDocument() }) { uri ->
+        val owner = pickerOwner
+        pickerOwner = 0L
+        if (uri != null) pickerError = session.prepareSelection(owner, uri)
+    }
+    val choose: () -> Unit = {
+        if (pickerOwner == 0L && sessionId != 0L && sessionId == session.serviceId.value) {
+            pickerOwner = sessionId
+            try {
+                picker.launch(arrayOf("audio/*", "application/ogg", "audio/x-wav"))
+            } catch (_: RuntimeException) {
+                pickerOwner = 0L
+                pickerError = "Не удалось открыть приложение «Файлы». Проверьте настройки телефона."
+            }
+        }
+    }
     val screen = LocalView.current
     LaunchedEffect(role, peer.step) {
         if (role == Role.HOME || peer.step != LinkStep.ONLINE) {
@@ -63,11 +86,18 @@ private fun MainApp(session: SyncSession) {
             page == "tune" -> TuningPage(session, role, player, peer, back)
             role == Role.HOME -> Home(session, player.notice, { page = "help" }, { page = "privacy" })
             role == Role.SOLO || peer.step == LinkStep.ONLINE ->
-                PlayerScreen(session, role, player, peer, back) { page = "tune" }
+                PlayerScreen(session, role, player, peer, back, choose) { page = "tune" }
             else -> PairScreen(session, role, peer, back)
         }
     }
-    if (leave) AlertDialog(
+    val message = pickerError
+    if (message != null) AlertDialog(
+        onDismissRequest = { pickerError = null },
+        title = { Text("Файл не открыт") },
+        text = { Text(message) },
+        confirmButton = { TextButton(onClick = { pickerError = null }) { Text("Понятно") } }
+    )
+    else if (leave) AlertDialog(
         onDismissRequest = { leave = false },
         title = { Text(if (role == Role.SOLO) "Закрыть плеер?" else "Завершить сеанс?") },
         text = { Text("Звук остановится. Временная копия трека удалится, исходный файл останется на телефоне.") },
