@@ -2,7 +2,10 @@
 
 Два Android-телефона воспроизводят одну запись по Wi-Fi. Можно оставить стерео на обоих или отдать одному левый канал, а другому правый. Для локальных файлов интернет и регистрация не нужны.
 
-[Скачать APK 3.0.2](https://github.com/cj-isus/audio_sync/releases/download/v3.0.2/AudioSynchronizer-3.0.2-rustore.apk) · [Страница проекта](https://cj-isus.github.io/audio_sync/) · [Релиз и контрольная сумма](https://github.com/cj-isus/audio_sync/releases/tag/v3.0.2) · [Конфиденциальность](https://cj-isus.github.io/audio_sync/privacy/)
+> [!WARNING]
+> Не используйте 3.0.2 для личных записей. При смене пары во время выбора файла запись может попасть в следующую подтверждённую пару. Дождитесь исправленной версии.
+
+[Проверить обновления](https://github.com/cj-isus/audio_sync/releases) · [Страница проекта](https://cj-isus.github.io/audio_sync/) · [О версии 3.0.2](https://github.com/cj-isus/audio_sync/releases/tag/v3.0.2) · [Конфиденциальность](https://cj-isus.github.io/audio_sync/privacy/)
 
 <p>
   <img src="docs/media/home.webp" width="30%" alt="Главный экран">
