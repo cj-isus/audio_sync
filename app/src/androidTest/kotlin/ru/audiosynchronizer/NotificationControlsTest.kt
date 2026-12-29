@@ -18,7 +18,7 @@ class NotificationControlsTest {
             try {
                 val paused = NotificationState("Трек", "На паузе", false, true, false)
                 val offline = NotificationState("Трек", "Восстанавливаем пару", false, false, true)
-                fun buttons(state: NotificationState) = controls.build(state, media.sessionToken).actions
+                fun buttons(state: NotificationState, id: Long = 10L) = controls.build(state, media.sessionToken, id).actions
                 fun assertRevoked(action: PendingIntent) {
                     try {
                         action.send()
@@ -34,8 +34,11 @@ class NotificationControlsTest {
                 assertEquals(2, fresh.size)
                 old.forEach { assertRevoked(it.actionIntent) }
                 assertNotEquals(old.last().actionIntent, fresh.last().actionIntent)
-                controls.revokeControls()
+                val replacement = buttons(paused, 11L)
                 fresh.forEach { assertRevoked(it.actionIntent) }
+                assertNotEquals(fresh.last().actionIntent, replacement.last().actionIntent)
+                controls.revokeControls()
+                replacement.forEach { assertRevoked(it.actionIntent) }
             } finally {
                 controls.revokeControls()
                 media.release()

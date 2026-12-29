@@ -23,6 +23,10 @@ class SyncSession(private val app: Context) : LinkEvents {
     private val scope = MainScope()
     private val currentRole = MutableStateFlow(Role.HOME)
     val role = currentRole.asStateFlow()
+    // Owned by the main thread. Searching without a selected peer needs no service.
+    private var nextServiceId = android.os.SystemClock.elapsedRealtimeNanos()
+    private val requestedService = MutableStateFlow(0L)
+    internal val serviceId = requestedService.asStateFlow()
     val discovery = DiscoveryManager(app)
     val hotspot = HotspotManager(app)
     val link = RoomLink(scope, discovery, this)
@@ -66,7 +70,9 @@ class SyncSession(private val app: Context) : LinkEvents {
 
     private fun startService(): Boolean {
         return try {
-            SyncService.start(app)
+            val id = ++nextServiceId
+            SyncService.start(app, id, role.value == Role.SOLO)
+            requestedService.value = id
             true
         } catch (_: RuntimeException) {
             leave("Android не запустил сеанс. Откройте приложение и повторите.")
@@ -81,20 +87,21 @@ class SyncSession(private val app: Context) : LinkEvents {
 
     fun backToSearch() {
         if (role.value != Role.LISTENER) return
+        requestedService.value = 0L
         cancelTransfers()
         player.clear()
         link.search()
-        SyncService.stop(app)
     }
 
     fun leave(message: String? = null) {
+        // Even a cancelled foreground start must publish before Android can stop it.
+        requestedService.value = 0L
         link.reset()
         cancelTransfers()
         clearPending = false
         hotspot.stop()
         player.clear()
         currentRole.value = Role.HOME
-        SyncService.stop(app)
         player.notice(message)
     }
 

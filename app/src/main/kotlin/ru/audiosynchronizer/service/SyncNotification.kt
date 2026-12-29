@@ -46,6 +46,7 @@ class SyncNotification(private val context: Context) {
     private val channel = "pair-playback"
     private val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
     private val controls = mutableMapOf<String, PendingIntent>()
+    private var serviceId = 0L
 
     init {
         val c = NotificationChannel(channel, "Сеанс и плеер", NotificationManager.IMPORTANCE_LOW)
@@ -54,7 +55,8 @@ class SyncNotification(private val context: Context) {
     }
 
     private fun command(action: String) = controls.getOrPut(action) {
-        PendingIntent.getService(context, 0, Intent(context, SyncService::class.java).setAction(action), flags)
+        val intent = Intent(context, SyncService::class.java).setAction(action).putExtra(SyncService.SERVICE_ID, serviceId)
+        PendingIntent.getService(context, serviceId.hashCode(), intent, flags)
     }
 
     // Replacing a notification alone does not revoke commands held by the system UI.
@@ -63,19 +65,27 @@ class SyncNotification(private val context: Context) {
         controls.clear()
     }
 
-    fun build(state: NotificationState, token: MediaSession.Token): Notification {
-        if (state.recovering) revokeControls()
+    private fun builder() = Notification.Builder(context, channel)
+        .setSmallIcon(R.drawable.ic_stat)
+        .setShowWhen(false)
+        .setOnlyAlertOnce(true)
+        .setVisibility(Notification.VISIBILITY_PRIVATE)
+        .setOngoing(true)
+
+    fun closing(): Notification = builder()
+        .setContentTitle("Аудиосинхронизатор")
+        .setContentText("Завершаем сеанс")
+        .build()
+
+    fun build(state: NotificationState, token: MediaSession.Token, request: Long): Notification {
+        if (state.recovering || serviceId != request) revokeControls()
+        serviceId = request
         val open = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP), flags)
-        val builder = Notification.Builder(context, channel)
-            .setSmallIcon(R.drawable.ic_stat)
+        val builder = builder()
             .setContentTitle(state.title)
             .setContentText(state.subtitle)
             .setContentIntent(open)
-            .setShowWhen(false)
-            .setOnlyAlertOnce(true)
-            .setVisibility(Notification.VISIBILITY_PRIVATE)
-            .setOngoing(true)
         if (state.pause || state.play) {
             val icon = if (state.pause) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
             val label = if (state.pause) "Пауза" else "Играть"

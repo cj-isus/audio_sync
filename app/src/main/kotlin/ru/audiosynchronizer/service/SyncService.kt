@@ -1,5 +1,6 @@
 package ru.audiosynchronizer.service
 
+import android.app.Notification
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -28,6 +29,10 @@ class SyncService : Service() {
     private var last: NotificationState? = null
     private var lastPosition = -1L
     private var lastUpdate = 0L
+    private var lastStartId = 0
+    private var serviceId = 0L
+    private var lastActive = 0L
+    private val current get() = serviceId != 0L && serviceId == session.serviceId.value
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -37,35 +42,64 @@ class SyncService : Service() {
         notifications = SyncNotification(this)
         media = MediaSession(this, "AudioSynchronizer")
         media.setCallback(object : MediaSession.Callback() {
-            override fun onPlay() = session.player.play()
-            override fun onPause() = session.player.pause()
+            override fun onPlay() { if (current) session.player.play() }
+            override fun onPause() { if (current) session.player.pause() }
             override fun onStop() = endFromControls()
-            override fun onSeekTo(pos: Long) = session.player.seek(pos * MS)
+            override fun onSeekTo(pos: Long) { if (current) session.player.seek(pos * MS) }
         })
         scope.launch {
-            combine(session.role, session.link.status, session.player.status) { role, peer, state ->
-                Triple(role, peer, state)
-            }.collect { (role, peer, state) ->
-                if (role != Role.HOME) render(role, peer, state)
-            }
+            // Read the live values on the main thread. A queued emission can
+            // belong to an earlier session that has already been replaced.
+            combine(session.serviceId, session.link.status, session.player.status) { _, _, _ -> Unit }
+                .collect { refresh() }
         }
         scope.launch {
-            var active = SystemClock.elapsedRealtime()
             while (isActive) {
                 val player = session.player.current
                 val peer = session.link.status.value
-                val work = player.playing || player.working ||
+                val work = current && (player.playing || player.working ||
                     peer.step == LinkStep.SYNC || peer.step == LinkStep.RETURNING ||
-                    (peer.recovering && peer.step != LinkStep.FAILED)
+                    (peer.recovering && peer.step != LinkStep.FAILED))
                 locks.update(work)
                 val now = SystemClock.elapsedRealtime()
-                if (work) active = now
-                if (now - active > 30 * 60_000L) {
+                if (work) lastActive = now
+                if (current && now - lastActive > 30 * 60_000L) {
                     session.leave("Сеанс завершён после 30 минут без воспроизведения.")
-                    break
                 }
                 delay(1000)
             }
+        }
+    }
+
+    private fun finishRequest() {
+        if (lastStartId == 0) return
+        // A newer start may already be in Android's queue. Never stop that one.
+        stopSelfResult(lastStartId)
+        lastStartId = 0
+        serviceId = 0L
+        notifications.revokeControls()
+        media.isActive = false
+        locks.update(false)
+    }
+
+    private fun refresh() {
+        if (lastStartId == 0) return
+        if (!current) return finishRequest()
+        render(session.role.value, session.link.status.value, session.player.current)
+    }
+
+    private inline fun promote(solo: Boolean, playing: Boolean, notification: () -> Notification): Boolean {
+        val types = if (Build.VERSION.SDK_INT < 29) 0 else {
+            (if (solo) 0 else ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE) or
+                (if (solo || playing) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
+        }
+        return try {
+            ServiceCompat.startForeground(this, 17, notification(), types)
+            true
+        } catch (_: RuntimeException) {
+            if (current) session.leave("Android прервал фоновый сеанс. Откройте плеер заново.")
+            finishRequest()
+            false
         }
     }
 
@@ -73,17 +107,10 @@ class SyncService : Service() {
         val view = NotificationState.from(role, peer, state)
         val playerVisible = state.track != null && !state.working
         if (last != view) {
-            val types = if (Build.VERSION.SDK_INT < 29) 0 else {
-                (if (role != Role.SOLO) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else 0) or
-                    (if (role == Role.SOLO || state.playing) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
+            val shown = promote(role == Role.SOLO, state.playing) {
+                notifications.build(view, media.sessionToken, serviceId)
             }
-            try {
-                ServiceCompat.startForeground(this, 17, notifications.build(view, media.sessionToken), types)
-            } catch (_: RuntimeException) {
-                session.leave("Android прервал фоновый сеанс. Откройте плеер заново.")
-                stopSelf()
-                return
-            }
+            if (!shown) return
             media.isActive = playerVisible && !view.recovering
             media.setMetadata(MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, view.title)
@@ -114,25 +141,34 @@ class SyncService : Service() {
     // Android may still deliver the previous notification's action while replacing it.
     // Let the recovery screen confirm discarding the retained track in that case.
     private fun endFromControls() {
-        if (!session.link.status.value.recovering) session.leave()
+        if (current && !session.link.status.value.recovering) session.leave()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (session.role.value == Role.HOME) {
-            stopSelf(startId)
-            return START_NOT_STICKY
+        lastStartId = startId
+        val request = intent?.getLongExtra(SERVICE_ID, 0L) ?: 0L
+        if (intent?.action == START) {
+            serviceId = request
+            lastActive = SystemClock.elapsedRealtime()
+            last = null
+            // Back may have cancelled the session before onCreate. Android
+            // still requires this start to promote synchronously before stop.
+            if (current) refresh()
+            else promote(intent.getBooleanExtra(SOLO, false), false) { notifications.closing() }
+        } else if (current && request == serviceId) {
+            when (intent?.action) {
+                PAUSE -> session.player.pause()
+                PLAY -> session.player.play()
+                END -> endFromControls()
+            }
         }
-        when (intent?.action) {
-            PAUSE -> session.player.pause()
-            PLAY -> session.player.play()
-            END -> endFromControls()
-        }
+        if (!current) finishRequest()
         return START_NOT_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         session.leave()
-        stopSelf()
+        finishRequest()
     }
 
     override fun onDestroy() {
@@ -145,10 +181,16 @@ class SyncService : Service() {
     }
 
     companion object {
+        private const val START = "ru.audiosynchronizer.START"
+        private const val SOLO = "solo"
+        internal const val SERVICE_ID = "serviceId"
         const val END = "ru.audiosynchronizer.END"
         const val PAUSE = "ru.audiosynchronizer.PAUSE"
         const val PLAY = "ru.audiosynchronizer.PLAY"
-        fun start(context: Context) { context.startForegroundService(Intent(context, SyncService::class.java)) }
-        fun stop(context: Context) { context.stopService(Intent(context, SyncService::class.java)) }
+        fun start(context: Context, id: Long, solo: Boolean) {
+            val intent = Intent(context, SyncService::class.java).setAction(START)
+                .putExtra(SERVICE_ID, id).putExtra(SOLO, solo)
+            checkNotNull(context.startForegroundService(intent))
+        }
     }
 }

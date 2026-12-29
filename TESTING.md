@@ -98,6 +98,23 @@ python -B measure_delay.py --read recording.wav
 
 ## Для разработчика
 
+### Быстрый выход и повторный запуск
+
+На эмуляторе нажмите «Создать пару» и сразу «Назад». Повторите с «Проверить звук». На втором устройстве выберите адрес и вернитесь к списку во время соединения. Приложение должно оставаться доступным без зависшего уведомления. Откройте новую пару и убедитесь, что её приглашение остаётся на экране.
+
+Для повторения гонки в одном обороте главного потока установите на тестовый эмулятор отладочное приложение и тесты из распакованного комплекта. В переменной окружения `ANDROID_SERIAL` укажите идентификатор эмулятора из `adb devices`.
+
+```sh
+adb install -r -t audio-debug.apk
+adb install -r -t audio-tests.apk
+adb shell am instrument -w -r -e class ru.audiosynchronizer.ForegroundStartTest ru.audiosynchronizer.debug.test/androidx.test.runner.AndroidJUnitRunner
+adb shell am instrument -w -r -e class ru.audiosynchronizer.NotificationControlsTest ru.audiosynchronizer.debug.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+Первый тест отменяет запуск до первого вызова службы. Он также проверяет повторный вход, запоздалую команду завершения, действующую команду и отсутствие службы через 11 секунд. По умолчанию этот тест доступен на эмуляторах с оборудованием `ranchu` и `goldfish`. Для осознанного запуска на выделенном физическом устройстве добавьте `-e allowPhysical true` перед именем тестового пакета. Второй проверяет отзыв кнопок при восстановлении соединения, замене и завершении сеанса. Для каждого запуска ожидайте `OK (1 test)`, статус теста 0 и итоговый код инструментария −1. Пропущенный тест со статусом −3 или −4 не засчитывается.
+
+### Проверки на компьютере
+
 ```sh
 ./gradlew :app:testDebugUnitTest :app:lintRelease
 python -B -m unittest discover -s tools -v
