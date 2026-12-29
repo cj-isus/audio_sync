@@ -85,7 +85,10 @@ fun PlayerScreen(session: SyncSession, role: Role, player: PlayerState, peer: Pe
             Box(Modifier.weight(1f)) { Status("Пара подключена", Mint) }
             Text("Wi-Fi  ·  " + millis(peer.rttNs), color=Muted, fontSize=13.sp)
         }
-        Notice(player.notice) { control.notice(null) }
+        // Leave the transport in place when a notice appears on a short, wide display.
+        if (!wide || player.working || player.track == null) {
+            Notice(player.notice) { control.notice(null) }
+        }
         when {
             player.phase == Phase.CLEARING -> Sheet { Status("Отменяем передачу",tint,true) }
             player.working -> {
@@ -214,7 +217,9 @@ private fun ColumnScope.Dial(fraction: Float, beat: Float, tint: Color, countdow
 @Composable
 private fun PlayerCard(control: PlaybackController, s: PlayerState, guest: Boolean, tint: Color, wide: Boolean) {
     val track = s.track ?: return
-    val label = when (s.phase) {
+    val label = if (s.pausedByListener && (s.phase == Phase.PAUSED || s.phase == Phase.READY)) {
+        "Пауза со второго телефона"
+    } else when (s.phase) {
         Phase.PRIMING -> "Готовим динамики"
         Phase.COUNTDOWN -> "Старт через мгновение"
         Phase.PLAYING -> "Играет"
@@ -230,6 +235,12 @@ private fun PlayerCard(control: PlaybackController, s: PlayerState, guest: Boole
     val demo = track.title == CheckSignal.TITLE
     val beat = if (!live) 0f else if (demo) (1f - (s.positionNs % SECOND) / 370000000f).coerceAtLeast(0f)
         else s.peaks.getOrNull((fraction*s.peaks.size).toInt()) ?: 0f
+
+    @Composable fun PlaybackStatus() {
+        Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+            Status(label, tint, s.phase == Phase.PRIMING)
+        }
+    }
 
     @Composable fun TrackInfo() {
         Column(Modifier.fillMaxWidth(),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(4.dp)) {
@@ -297,17 +308,21 @@ private fun PlayerCard(control: PlaybackController, s: PlayerState, guest: Boole
                 verticalAlignment = if (tall) Alignment.CenterVertically else Alignment.Top) {
                 Column(Modifier.weight(.42f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     TrackInfo()
-                    Dial(fraction, beat, tint, s.countdownNs, live, if (tall) 140.dp else 104.dp)
+                    if (s.notice != null) {
+                        Notice(s.notice) { control.notice(null) }
+                    } else {
+                        Dial(fraction, beat, tint, s.countdownNs, live, if (tall) 140.dp else 104.dp)
+                    }
                 }
                 Column(Modifier.weight(.58f), horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Status(label, tint, s.phase == Phase.PRIMING)
+                    PlaybackStatus()
                     Controls()
                     Timeline()
                 }
             }
         } else {
-            Box(Modifier.align(Alignment.CenterHorizontally)) { Status(label,tint,s.phase==Phase.PRIMING) }
+            Box(Modifier.align(Alignment.CenterHorizontally)) { PlaybackStatus() }
             Dial(fraction,beat,tint,s.countdownNs,live)
             TrackInfo()
             Timeline()

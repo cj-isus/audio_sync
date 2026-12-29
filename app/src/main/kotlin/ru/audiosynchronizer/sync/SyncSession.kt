@@ -446,7 +446,7 @@ class SyncSession(private val app: Context) : LinkEvents {
             is Primed -> player.primed(packet.revision)
             is Anchor -> player.accept(packet.timeline)
             is Ack -> { checkWire(host); player.acknowledge(packet.revision) }
-            Pause -> { checkWire(host); player.pause("Второй телефон поставил на паузу.") }
+            Pause -> { checkWire(host); player.pause(byListener = true) }
             is Problem -> {
                 when (packet.reason) {
                     Fault.SPACE, Fault.CORRUPT, Fault.CANCELLED -> {

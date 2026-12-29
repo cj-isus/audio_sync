@@ -96,7 +96,7 @@ class PlaybackController(
     private fun prepare(id: Long) {
         val audio = source ?: return
         stopAudio()
-        update { it.copy(phase = Phase.PRIMING, stats = AudioStats(), notice = null) }
+        update { it.preparingOutput() }
         if (!focus.request()) {
             problem(Fault.FOCUS)
             return
@@ -216,7 +216,7 @@ class PlaybackController(
             link.send(Ack(t.revision))
         } else {
             stopAudio()
-            update { it.copy(positionNs = t.fromNs, phase = phaseAt(t.fromNs, it.durationNs), countdownNs = 0) }
+            update { it.stoppedAt(t.fromNs) }
         }
     }
 
@@ -277,32 +277,26 @@ class PlaybackController(
         } else pauseAt(target)
     }
 
-    fun pause(message: String? = null, tellPeer: Boolean = true) {
+    fun pause(message: String? = null, tellPeer: Boolean = true, byListener: Boolean = false) {
         if (!current.playing) return
         val position = if (timeline.timeline.playing && current.phase != Phase.PRIMING)
             timeline.timeline.position(now, current.durationNs) else current.positionNs
-        pauseAt(position, tellPeer)
+        pauseAt(position, tellPeer, byListener)
         if (message != null) notice(message)
     }
 
-    private fun pauseAt(ns: Long, tellPeer: Boolean = true) {
+    private fun pauseAt(ns: Long, tellPeer: Boolean = true, byListener: Boolean = false) {
         stopAudio()
         if (!listener) {
             val t = timeline.pause(ns, now)
             if (host && link.online && tellPeer) link.send(Anchor(t))
         } else if (tellPeer && link.online) link.send(Pause)
-        update { it.copy(phase = phaseAt(ns, it.durationNs), positionNs = ns, countdownNs = 0L) }
+        update { it.stoppedAt(ns, byListener) }
     }
 
     fun sendPosition() {
         if (source == null || !host || !link.online) return
         pauseAt(current.positionNs)
-    }
-
-    private fun phaseAt(position: Long, duration: Long) = when {
-        position >= duration -> Phase.ENDED
-        position == 0L -> Phase.READY
-        else -> Phase.PAUSED
     }
 
     internal fun problem(fault: Fault, failure: OutputWatchdog.Failure? = null) {

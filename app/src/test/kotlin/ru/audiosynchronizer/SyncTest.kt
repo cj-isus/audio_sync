@@ -10,6 +10,43 @@ import kotlin.random.Random
 
 class SyncTest {
     private val clock = ClockSynchronizer()
+    private val sampleTrack = Track("Проверка", 48_000, 2, 192_000, "a".repeat(64))
+
+    @Test fun listenerPauseKeepsPositionAndSettingsWithoutAddingAnError() {
+        val state = PlayerState(Phase.PLAYING, sampleTrack, delayMs = -32, output = Output.LEFT)
+        val paused = state.stoppedAt(274 * MS, byListener = true)
+        assertEquals(Phase.PAUSED, paused.phase)
+        assertEquals(274 * MS, paused.positionNs)
+        assertTrue(paused.canPlay)
+        assertTrue(paused.pausedByListener)
+        assertNull(paused.notice)
+        assertEquals(-32, paused.delayMs)
+        assertEquals(Output.LEFT, paused.output)
+        assertFalse(paused.stoppedAt(510 * MS).pausedByListener)
+    }
+
+    @Test fun pauseDuringCountdownClearsOnNextStart() {
+        val pending = PlayerState(Phase.COUNTDOWN, sampleTrack, countdownNs = 2 * SECOND)
+        val paused = pending.stoppedAt(0, byListener = true)
+        assertEquals(Phase.READY, paused.phase)
+        assertEquals(0L, paused.countdownNs)
+        assertTrue(paused.pausedByListener)
+        val starting = paused.preparingOutput()
+        assertEquals(Phase.PRIMING, starting.phase)
+        assertFalse(starting.pausedByListener)
+        assertFalse(starting.canPlay)
+    }
+
+    @Test fun listenerPauseDoesNotReplaceErrorsOrEndOfTrack() {
+        val state = PlayerState(Phase.PLAYING, sampleTrack, notice = "Проверьте аудиовыход.")
+        val paused = state.stoppedAt(500 * MS, byListener = true)
+        assertEquals(state.notice, paused.notice)
+        assertNull(paused.preparingOutput().notice)
+        val end = state.stoppedAt(sampleTrack.durationNs, byListener = true)
+        assertEquals(Phase.ENDED, end.phase)
+        assertFalse(end.pausedByListener)
+    }
+
     private fun sample(at: Long, offset: Long, outward: Long = 2*MS, back: Long = 2*MS, work: Long = MS): Boolean =
         clock.observe(at, at+outward+offset, at+outward+offset+work, at+outward+back+work)
 
