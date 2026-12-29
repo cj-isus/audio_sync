@@ -191,6 +191,9 @@ def main() -> int:
                 raise RuntimeError(f"Разные позиции после {step} в мс — {positions}.")
         if data[1].get("SEEK", {}).get("pos") != 11000:
             raise RuntimeError("Второй телефон не перешёл на 11-ю секунду.")
+        held = data[1].get("REUSED", {}).get("pos", 0)
+        if held < 11000 or held != data[1].get("INTERRUPTED", {}).get("pos"):
+            raise RuntimeError("До сверки с первым телефоном позиция второго изменилась.")
         report["passed"] = True
     finally:
         if installed:

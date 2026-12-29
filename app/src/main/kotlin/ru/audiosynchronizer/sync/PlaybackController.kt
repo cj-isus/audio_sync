@@ -45,7 +45,11 @@ class PlaybackController(
         stopAudio()
         waveform?.cancel()
         if (source !== track) source?.let { old -> scope.launch(Dispatchers.IO) { old.close() } }
-        val existingPeaks = if (track != null && source === track) current.peaks else emptyList()
+        val reused = track != null && source === track
+        val existingPeaks = if (reused) current.peaks else emptyList()
+        // Keep the paused cursor visible while the host confirms the position.
+        // Reset the revision even for identical PCM, as this can be a new selection.
+        val displayPosition = if (reused && listener) current.positionNs else 0L
         source = track
         timeline = TimelineManager()
         listenerRevision = 0
@@ -55,7 +59,7 @@ class PlaybackController(
             sending -> Phase.SENDING
             else -> Phase.READY
         }
-        state.value = PlayerState(initial, track?.meta,
+        state.value = PlayerState(initial, track?.meta, positionNs = displayPosition,
             delayMs = current.delayMs, output = current.output, peaks = existingPeaks)
         if (track != null && existingPeaks.isEmpty()) waveform = scope.launch {
             val shape = withContext(Dispatchers.IO) { runCatching { track.waveform() }.getOrDefault(emptyList()) }

@@ -322,11 +322,20 @@ class PairTest {
         report("SEEK")
         await("resumed") { state.phase == Phase.PLAYING && state.positionNs >= 13 * SECOND && state.stats.signalFrames > 0 }
         report("RESUMED")
-        ui { session.link.connection?.close() }
-        await("drop") { peer.step != LinkStep.ONLINE }
-        report("INTERRUPTED")
-        // ONLINE may precede the new offer. A reused track resets the output stats
-        // before it receives the host's authoritative position.
+        // Observe the brief READY state before the host sends its paused anchor.
+        // Polling RESTORED alone would miss a jump to zero on the lock screen.
+        val pendingPosition = runBlocking {
+            val ready = async(Dispatchers.Main.immediate, start = CoroutineStart.UNDISPATCHED) {
+                withTimeout(55_000) { session.player.status.first { it.phase == Phase.READY } }
+            }
+            ui { session.link.connection?.close() }
+            await("drop") { peer.step != LinkStep.ONLINE }
+            val paused = state.positionNs
+            report("INTERRUPTED")
+            ready.await().positionNs.also { assertEquals(paused, it) }
+        }
+        assertTrue("Reused audio must retain its paused cursor", pendingPosition >= 11 * SECOND)
+        event("REUSED pos=${pendingPosition / MS}")
         await("restored",55_000) {
             peer.step == LinkStep.ONLINE && state.phase == Phase.PAUSED && state.stats.callbacks == 0L
         }

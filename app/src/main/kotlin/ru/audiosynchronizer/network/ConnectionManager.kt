@@ -19,6 +19,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 // peer that advertised it on this particular connection.
 private const val RESUME_SUFFIX = " [R1]"
 
+private const val PLAY_CHECK_MS = 400L
+private const val PLAY_TIMEOUT_NS = 2200 * MS
+
+// If the scheduler woke us late, a live peer's heartbeat may still be waiting for
+// our reader. Defer exactly one tick when it was fresh at the scheduled check.
+// A second check is necessarily due after the missed deadline, even if also late.
+internal fun peerTimedOut(lastPacketNs: Long, dueNs: Long, nowNs: Long, playing: Boolean): Boolean {
+    val age = nowNs - lastPacketNs
+    if (!playing) return age > 9 * SECOND
+    if (age <= PLAY_TIMEOUT_NS) return false
+    val missedTick = nowNs - dueNs >= PLAY_CHECK_MS * MS
+    return !missedTick || dueNs - lastPacketNs > PLAY_TIMEOUT_NS || age >= 8 * SECOND
+}
+
 /** Single-use transport. A disconnect only closes resources owned by this attempt. */
 class ConnectionManager(
     private val tls: PeerTls,
@@ -166,14 +180,16 @@ class ConnectionManager(
                     }
                 }
                 val watchdog = launch {
+                    var lastCheck = nowNs()
                     while (isActive && !closed.get()) {
-                        // Only shorten the deadline when there is an audible timeline to stop.
                         // Decoding and large transfers may legitimately delay control packets.
-                        delay(if (playing) 400L else 1500L)
-                        val since = writingSince
+                        val interval = if (playing) PLAY_CHECK_MS else 1500L
+                        val due = lastCheck + interval * MS
+                        delay(interval)
                         val now = nowNs()
-                        val readTimeout = if (playing) 2200 * MS else 9 * SECOND
-                        if (now - lastPacket > readTimeout || (since != 0L && now - since > 8 * SECOND)) {
+                        lastCheck = now
+                        val since = writingSince
+                        if (peerTimedOut(lastPacket, due, now, playing) || (since != 0L && now - since > 8 * SECOND)) {
                             close()
                             break
                         }
