@@ -33,6 +33,41 @@ internal fun peerTimedOut(lastPacketNs: Long, dueNs: Long, nowNs: Long, playing:
     return !missedTick || dueNs - lastPacketNs > PLAY_TIMEOUT_NS || age >= 8 * SECOND
 }
 
+/** One ordered reader per connection. Reserve space for clock traffic without
+ * increasing the number of queued audio blocks or delayed player commands. */
+internal class IncomingQueue {
+    private companion object {
+        const val REGULAR = 3
+        // At 900 ms per probe this covers the 12-second clock freshness window.
+        const val CLOCK_HEADROOM = 16
+    }
+
+    data class Packet(val message: Message, val atNs: Long) {
+        val regular get() = message !is Pong && message !is Quality
+    }
+
+    private val queue = Channel<Packet>(REGULAR + CLOCK_HEADROOM)
+    private val slots = Semaphore(REGULAR)
+
+    suspend fun send(message: Message, atNs: Long) {
+        val packet = Packet(message, atNs)
+        if (packet.regular) slots.acquire()
+        // A cancelled send terminates the sole reader. A packet can already have
+        // reached the consumer at cancellation, so only the consumer releases.
+        queue.send(packet)
+    }
+
+    suspend fun next(): Packet? {
+        val result = queue.receiveCatching()
+        result.exceptionOrNull()?.let { throw it }
+        val packet = result.getOrNull() ?: return null
+        if (packet.regular) slots.release()
+        return packet
+    }
+
+    fun close(cause: Throwable? = null) = queue.close(cause)
+}
+
 /** Single-use transport. A disconnect only closes resources owned by this attempt. */
 class ConnectionManager(
     private val tls: PeerTls,
@@ -76,15 +111,20 @@ class ConnectionManager(
         val hello: Hello
     )
 
-    private data class Received(val message: Message, val atNs: Long)
+    internal val isClosed: Boolean get() = closed.get()
+    @Volatile internal var peerLeft = false
+        private set
 
-    private suspend fun readPackets(source: DataInputStream, packets: Channel<Received>) {
+    private suspend fun readPackets(source: DataInputStream, packets: IncomingQueue) {
         try {
             while (!closed.get()) {
                 val msg = MessageCodec.read(source)
                 if (closed.get()) break
                 val now = nowNs()
                 lastPacket = now
+                // A complete Leave belongs to this transport even if the consumer
+                // is still handling a previous command when the watchdog fires.
+                if (msg == Leave) peerLeft = true
                 when (msg) {
                     is Ping -> {
                         checkWire(endpoint == null)
@@ -92,7 +132,7 @@ class ConnectionManager(
                     }
                     Heartbeat -> Unit
                     is Hello -> throw ProtocolError()
-                    else -> packets.send(Received(msg, now))
+                    else -> packets.send(msg, now)
                 }
                 if (msg == Leave) break
             }
@@ -198,11 +238,12 @@ class ConnectionManager(
                 }
                 // A busy main thread must not hide incoming heartbeats. Keep a single
                 // ordered consumer and bound read-ahead even for 64 KiB audio blocks.
-                val packets = Channel<Received>(3)
+                val packets = IncomingQueue()
                 val reader = launch { readPackets(source, packets) }
                 try {
                     onLink(link.otherPin, link.code, hello.name.removeSuffix(RESUME_SUFFIX))
-                    for (packet in packets) {
+                    while (true) {
+                        val packet = packets.next() ?: break
                         // A local timeout or reset invalidates buffered playback commands.
                         if (closed.get()) break
                         onPacket(packet.message, packet.atNs)

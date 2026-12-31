@@ -180,19 +180,30 @@ class PairTransportTest {
         }
     }
 
-    @Test fun aSlowHandlerDoesNotBlockProbesOrReorderCommands() = exerciseSlowHandler(closeWhileBusy = false)
+    private enum class WhileBusy { DRAIN, CLOSE, TIMEOUT, LEAVE_QUEUED, LEAVE_BLOCKED }
 
-    @Test fun closingTheTransportDiscardsQueuedCommands() = exerciseSlowHandler(closeWhileBusy = true)
+    @Test fun aSlowHandlerDoesNotBlockProbesOrReorderCommands() = exerciseSlowHandler(WhileBusy.DRAIN)
 
-    private fun exerciseSlowHandler(closeWhileBusy: Boolean) = runBlocking {
+    @Test fun closingTheTransportDiscardsQueuedCommands() = exerciseSlowHandler(WhileBusy.CLOSE)
+
+    @Test fun watchdogTimeoutDiscardsTheClockAndCommandBacklog() = exerciseSlowHandler(WhileBusy.TIMEOUT)
+
+    @Test fun aQueuedLeaveSurvivesTheWatchdog() = exerciseSlowHandler(WhileBusy.LEAVE_QUEUED)
+
+    @Test fun aLeaveIsRecordedEvenWhenAllCommandSlotsAreTaken() = exerciseSlowHandler(WhileBusy.LEAVE_BLOCKED)
+
+    private fun exerciseSlowHandler(action: WhileBusy) = runBlocking {
+        val now = java.util.concurrent.atomic.AtomicLong(30 * SECOND)
         val guest = PeerTls.create()
-        val server = ConnectionManager(PeerTls.create(), null, "Host", guest.pin, System::nanoTime, port = 0)
+        val server = ConnectionManager(PeerTls.create(), null, "Host", guest.pin, now::get, port = 0)
         val port = CompletableDeferred<Int>()
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val first = Message.Quality(10 * MS, 10, 2 * MS)
         val received = mutableListOf<Message>()
         val commands = (1L..64L).map { Message.Ack(it) }
+        val samples = (1L..14L).map { Message.Quality((10 + it) * MS, 10, MS) }
+        val prefix = samples.take(6) + commands[0] + samples.drop(6) + commands[1]
         val job = launch(Dispatchers.IO) {
             server.run({ port.complete(it) }, { _, _, _ -> server.playing = true }, { msg, _ ->
                 received.add(msg)
@@ -213,22 +224,40 @@ class PairTransportTest {
                 assertTrue(MessageCodec.read(input) is Message.Hello)
                 MessageCodec.write(output, first)
                 withTimeout(5000) { entered.await() }
-                MessageCodec.write(output, commands.first())
-                MessageCodec.write(output, Message.Heartbeat)
+                for (msg in prefix) {
+                    MessageCodec.write(output, msg)
+                    MessageCodec.write(output, Message.Heartbeat)
+                }
                 MessageCodec.write(output, Message.Ping(77))
+                // The reader must get all the way through the burst before the
+                // first callback is allowed to finish.
                 assertEquals(77L, (readReply(input) as Message.Pong).t1)
                 assertEquals(listOf(first), received)
-                if (closeWhileBusy) {
-                    // The Pong proves that the reader has queued the first command.
-                    server.close()
-                } else {
-                    for (msg in commands.drop(1)) MessageCodec.write(output, msg)
-                    MessageCodec.write(output, Message.Leave)
+                when (action) {
+                    WhileBusy.CLOSE -> server.close()
+                    WhileBusy.TIMEOUT, WhileBusy.LEAVE_QUEUED, WhileBusy.LEAVE_BLOCKED -> {
+                        if (action != WhileBusy.TIMEOUT) {
+                            if (action == WhileBusy.LEAVE_BLOCKED) MessageCodec.write(output, commands[2])
+                            MessageCodec.write(output, Message.Leave)
+                            withTimeout(5000) { while (!server.peerLeft) delay(10) }
+                        }
+                        now.addAndGet(8 * SECOND)
+                        withTimeout(5000) { while (!server.isClosed) delay(10) }
+                    }
+                    WhileBusy.DRAIN -> {
+                        for (msg in commands.drop(2)) MessageCodec.write(output, msg)
+                        MessageCodec.write(output, Message.Leave)
+                    }
                 }
                 release.complete(Unit)
                 withTimeout(5000) { job.join() }
-                val expected = if (closeWhileBusy) listOf(first) else listOf(first) + commands + Message.Leave
+                val expected = if (action == WhileBusy.DRAIN) {
+                    listOf(first) + prefix + commands.drop(2) + Message.Leave
+                } else listOf(first)
                 assertEquals(expected, received)
+                val left = action == WhileBusy.DRAIN || action == WhileBusy.LEAVE_QUEUED ||
+                    action == WhileBusy.LEAVE_BLOCKED
+                assertEquals(left, server.peerLeft)
             }
         } finally {
             release.complete(Unit)

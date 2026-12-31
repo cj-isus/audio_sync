@@ -176,7 +176,7 @@ class RoomLink(
                 link.run(
                     onListening = {
                         withContext(Dispatchers.Main.immediate) {
-                            if (generation == token && !resume) {
+                            if (generation == token && !resume && !link.isClosed) {
                                 state.value = state.value.copy(step = LinkStep.WAIT)
                                 discovery.publish(cert.pin.take(4).uppercase())
                             }
@@ -184,7 +184,7 @@ class RoomLink(
                     },
                     onLink = { pin, code, name ->
                         withContext(Dispatchers.Main.immediate) {
-                            if (token == generation) {
+                            if (token == generation && connection === link && !link.isClosed) {
                                 if (resume) target = address else discovery.stopAll()
                                 candidate = pin
                                 state.value = state.value.copy(step = LinkStep.VERIFY, code = code, peerName = name)
@@ -201,7 +201,11 @@ class RoomLink(
                             lastDataAt = receivedAt
                             events.receiveChunk(link, msg.bytes)
                         } else withContext(Dispatchers.Main.immediate) {
-                            if (token == generation) dispatch(msg, receivedAt)
+                            // The transport can time out while this command waits for Main.
+                            // A Leave already in flight still ends this specific session.
+                            if (token == generation && connection === link && (!link.isClosed || msg == Leave)) {
+                                dispatch(msg, receivedAt)
+                            }
                         }
                     }
                 )
@@ -211,7 +215,11 @@ class RoomLink(
                 failure = e
             } finally {
                 link.close()
-                if (token == generation) disconnected(failure)
+                if (token == generation && connection === link) {
+                    // A queued Leave may have been discarded with stale commands.
+                    left = left || link.peerLeft
+                    disconnected(failure)
+                }
             }
         }
     }
